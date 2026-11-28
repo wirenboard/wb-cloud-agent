@@ -1,6 +1,9 @@
 import json
 import logging
+import re
+import subprocess
 from argparse import Namespace
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,14 +11,15 @@ import pytest
 
 from wb.cloud_agent.commands import del_provider, run_daemon
 from wb.cloud_agent.constants import (
+    EXIT_INVALIDARGUMENT,
+    EXIT_NOTCONFIGURED,
     NOCONNECT_LINK,
-    NOTCONFIGURED_EXIT_CODE,
     PRODUCTION_PROVIDER_NAME,
     UNKNOWN_LINK,
     WB6_DEVICE_TREE_COMPATIBLE,
     WB6_ENGINE_KEY_PREFIX,
 )
-from wb.cloud_agent.handlers.ping import CloudUnreachableError
+from wb.cloud_agent.handlers.curl import CloudNetworkError
 from wb.cloud_agent.main import main
 from wb.cloud_agent.settings import (
     AppSettings,
@@ -26,7 +30,18 @@ from wb.cloud_agent.settings import (
 )
 from wb.cloud_agent.utils import ConfigError, local_engine_key, write_to_file
 
-UNIT_FILE = Path(__file__).resolve().parents[1] / "debian" / "wb-cloud-agent.wb-cloud-agent@.service"
+
+def packaged_file(name: str) -> Path:
+    """
+    A file of the packaging tree: pybuild runs the suite from its build tree inside the source
+    root, so the tree is found by walking up from this file, as test_metrics_collector.py does.
+    """
+    return next(
+        parent / "debian" / name
+        for parent in Path(__file__).resolve().parents
+        if (parent / "debian" / name).is_file()
+    )
+
 
 BUILT_IN = {
     "LOG_LEVEL": "INFO",
@@ -58,6 +73,31 @@ def cloud_paths(tmp_path):
         patch("wb.cloud_agent.settings.DEFAULT_PROVIDER_CONF_FILE", str(default)),
     ):
         yield providers, default
+
+
+DAEMON_OPTIONS = Namespace(provider_name=PRODUCTION_PROVIDER_NAME, broker=None)
+
+
+@contextmanager
+def mocked_mqtt():
+    """
+    run_daemon against a mocked MQTT client. Unless the test patches the cloud itself, a stop is
+    reported while the daemon waits for the cloud, so no request leaves the test.
+    """
+    with (
+        patch("wb.cloud_agent.commands.signal.signal"),
+        patch("wb.cloud_agent.commands.read_activation_link", return_value=UNKNOWN_LINK),
+        patch("wb.cloud_agent.commands.wait_for_cloud_reachable", return_value=False),
+        patch("wb.cloud_agent.commands.MQTTCloudAgent") as mqtt_class,
+    ):
+        mqtt = mqtt_class.return_value
+        mqtt.authentication_failed = False
+        yield mqtt
+
+
+def main_with(options: Namespace) -> int:
+    with patch("wb.cloud_agent.main.parse_args", return_value=Namespace(**vars(options), func=run_daemon)):
+        return main()
 
 
 def write_config(providers: Path, provider: str, contents: str) -> Path:
@@ -176,19 +216,39 @@ def test_network_failure_does_not_recover_config(cloud_dirs):
     config = write_config(
         providers,
         PRODUCTION_PROVIDER_NAME,
-        json.dumps({"CLOUD_BASE_URL": "https://custom.example", "PING_PERIOD_SECONDS": 1}),
+        json.dumps({"CLOUD_BASE_URL": "https://custom.example", "REQUEST_PERIOD_SECONDS": 0}),
     )
     original = config.read_text()
-    options = Namespace(provider_name=PRODUCTION_PROVIDER_NAME, broker=None)
 
-    with patch(
-        "wb.cloud_agent.commands.wait_for_cloud_reachable",
-        side_effect=CloudUnreachableError("offline"),
+    with (
+        mocked_mqtt(),
+        # reachable once, then a stop is requested while the handshake is being retried
+        patch("wb.cloud_agent.commands.wait_for_cloud_reachable", side_effect=[True, False]),
+        patch("wb.cloud_agent.commands.make_start_up_request", side_effect=CloudNetworkError("offline")),
     ):
-        assert run_daemon(options) == 1
+        assert run_daemon(DAEMON_OPTIONS) == 0
 
     assert config.read_text() == original
     assert not broken_copies(config)
+
+
+def test_daemon_restores_a_missing_production_config_instead_of_exiting_6(cloud_dirs):
+    """The unit starts on the provider directory alone; exit 6 would stop systemd before any repair."""
+    providers, _default = cloud_dirs
+    (providers / PRODUCTION_PROVIDER_NAME).mkdir()
+
+    with mocked_mqtt():
+        assert main_with(DAEMON_OPTIONS) == 0
+
+    assert json.loads((providers / PRODUCTION_PROVIDER_NAME / "wb-cloud-agent.conf").read_text()) == BUILT_IN
+
+
+def test_daemon_exits_6_on_a_missing_custom_config(cloud_dirs):
+    providers, _default = cloud_dirs
+    (providers / "custom").mkdir()
+
+    assert main_with(Namespace(provider_name="custom", broker=None)) == EXIT_NOTCONFIGURED
+    assert not (providers / "custom" / "wb-cloud-agent.conf").exists()
 
 
 def test_main_turns_unusable_config_into_systemd_status(cloud_dirs):
@@ -196,17 +256,58 @@ def test_main_turns_unusable_config_into_systemd_status(cloud_dirs):
     providers, _default = cloud_dirs
     write_config(providers, "custom", "{broken")
 
-    with patch(
-        "wb.cloud_agent.main.parse_args",
-        return_value=Namespace(func=run_daemon, provider_name="custom", broker=None),
-    ):
-        assert main() == 6
+    assert main_with(Namespace(provider_name="custom", broker=None)) == 6
 
 
-@pytest.mark.skipif(not UNIT_FILE.is_file(), reason="the packaging tree is not part of the built package")
-def test_the_unit_stops_retrying_on_our_exit_status():
-    """The literal above only means anything if the unit keys on the same one."""
-    assert f"RestartPreventExitStatus={NOTCONFIGURED_EXIT_CODE}" in UNIT_FILE.read_text()
+@pytest.mark.parametrize(
+    "unit", ["wb-cloud-agent.wb-cloud-agent@.service", "wb-cloud-agent.wb-cloud-agent-metrics@.service"]
+)
+def test_the_unit_stops_retrying_on_our_exit_status(unit):
+    """
+    The exit codes only mean anything if the unit keys on the same numbers: a mismatch would put a
+    daemon with a wrong broker password into an endless restart loop. The metrics collector exits
+    with the same code 2 on a rejected login.
+    """
+    prevent = [
+        line
+        for line in packaged_file(unit).read_text().splitlines()
+        if line.startswith("RestartPreventExitStatus=")
+    ]
+    assert len(prevent) == 1
+    statuses = prevent[0].split("=", 1)[1].split()
+    assert {str(EXIT_INVALIDARGUMENT), str(EXIT_NOTCONFIGURED)} <= set(statuses)
+
+
+def test_the_agent_unit_keeps_restarting_with_a_growing_delay():
+    """The agent must neither stay down after a long cloud outage nor restart every 10 s forever."""
+    lines = packaged_file("wb-cloud-agent.wb-cloud-agent@.service").read_text().splitlines()
+
+    expected = {"StartLimitIntervalSec=0", "RestartSec=10", "RestartSteps=5", "RestartMaxDelaySec=300"}
+    assert expected <= set(lines)
+
+
+def test_postinst_starts_failed_instances_and_only_restarts_the_others(tmp_path):
+    """
+    The provider loop of the real postinst, run with systemctl and deb-systemd-invoke stubbed: an instance
+    left failed is started again, the rest get try-restart, which leaves stopped ones alone.
+    """
+    postinst = packaged_file("wb-cloud-agent.postinst").read_text()
+    pattern = r"^ *for provider in /etc/wb-cloud-agent/providers/\*; do$.*?^ *done$"
+    loop = re.search(pattern, postinst, re.M | re.S)
+    for provider in ("failed", "running"):
+        (tmp_path / provider).mkdir()
+    script = (
+        'systemctl() { [ "$*" = "--quiet is-failed wb-cloud-agent@failed" ]; }\n'
+        'deb-systemd-invoke() { echo "$*"; }\n'
+        + loop.group(0).replace("/etc/wb-cloud-agent/providers", str(tmp_path))
+    )
+
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+
+    assert sorted(result.stdout.splitlines()) == [
+        "start wb-cloud-agent@failed",
+        "try-restart wb-cloud-agent@running",
+    ]
 
 
 def test_invalid_log_level_does_not_stop_the_agent(cloud_dirs):

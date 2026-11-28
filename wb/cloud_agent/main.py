@@ -13,7 +13,8 @@ from wb.cloud_agent.commands import (
     run_daemon,
     show_providers,
 )
-from wb.cloud_agent.constants import NOTCONFIGURED_EXIT_CODE
+from wb.cloud_agent.constants import EXIT_NOTCONFIGURED
+from wb.cloud_agent.mqtt import check_broker_url
 from wb.cloud_agent.utils import ConfigError
 
 
@@ -79,7 +80,9 @@ def get_parser() -> ArgumentParser:
         "provider_name",
         help="Cloud Provider name to run",
     )
-    run_daemon_parser.add_argument("--broker", help="MQTT broker url", required=False)
+    run_daemon_parser.add_argument(
+        "--broker", help="MQTT broker url", required=False, type=validate_broker_url
+    )
     run_daemon_parser.set_defaults(func=run_daemon)
 
     return main_parser
@@ -100,6 +103,14 @@ def validate_provider_name(value: str) -> str:
     return value
 
 
+def validate_broker_url(value: str) -> str:
+    try:
+        check_broker_url(value)
+    except ValueError as exc:
+        raise ArgumentTypeError(str(exc)) from exc
+    return value
+
+
 def parse_args() -> Namespace:
     return get_parser().parse_args()
 
@@ -110,4 +121,4 @@ def main() -> int:
         return options.func(options)
     except ConfigError as exc:
         logging.error("Cannot use the provider config: %s", exc)
-        return NOTCONFIGURED_EXIT_CODE
+        return EXIT_NOTCONFIGURED
