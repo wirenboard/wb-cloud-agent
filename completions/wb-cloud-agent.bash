@@ -5,35 +5,35 @@
 #    source ~/.local/share/bash_completion/wb-cloud-agent
 # See also: https://github.com/scop/bash-completion/blob/main/doc/configuration.md
 
-_shtab_wb_subparsers=(add-provider use-on-premise del-provider del-all-providers cloud-unbind run-daemon)
+_shtab_wb_cloud_agent_subparsers=(add-provider use-on-premise del-provider del-all-providers cloud-unbind run-daemon)
 
-_shtab_wb_add_provider_option_strings=(-h --help --name)
-_shtab_wb_use_on_premise_option_strings=(-h --help --name)
-_shtab_wb_del_provider_option_strings=(-h --help)
-_shtab_wb_del_all_providers_option_strings=(-h --help)
-_shtab_wb_cloud_unbind_option_strings=(-h --help)
-_shtab_wb_run_daemon_option_strings=(-h --help --broker)
-_shtab_wb_option_strings=(-h --help)
+_shtab_wb_cloud_agent_add_provider_option_strings=(-h --help --name)
+_shtab_wb_cloud_agent_use_on_premise_option_strings=(-h --help --name)
+_shtab_wb_cloud_agent_del_provider_option_strings=(-h --help)
+_shtab_wb_cloud_agent_del_all_providers_option_strings=(-h --help)
+_shtab_wb_cloud_agent_cloud_unbind_option_strings=(-h --help)
+_shtab_wb_cloud_agent_run_daemon_option_strings=(-h --help --broker)
+_shtab_wb_cloud_agent_option_strings=(-h --help)
 
 
 
-_shtab_wb_pos_0_choices=(add-provider use-on-premise del-provider del-all-providers cloud-unbind run-daemon)
+_shtab_wb_cloud_agent_pos_0_choices=(add-provider use-on-premise del-provider del-all-providers cloud-unbind run-daemon)
 
-_shtab_wb_add_provider__h_nargs=0
-_shtab_wb_add_provider___help_nargs=0
-_shtab_wb_use_on_premise__h_nargs=0
-_shtab_wb_use_on_premise___help_nargs=0
-_shtab_wb_del_provider__h_nargs=0
-_shtab_wb_del_provider___help_nargs=0
-_shtab_wb_del_all_providers__h_nargs=0
-_shtab_wb_del_all_providers___help_nargs=0
-_shtab_wb_cloud_unbind__h_nargs=0
-_shtab_wb_cloud_unbind___help_nargs=0
-_shtab_wb_run_daemon__h_nargs=0
-_shtab_wb_run_daemon___help_nargs=0
-_shtab_wb_pos_0_nargs=A...
-_shtab_wb__h_nargs=0
-_shtab_wb___help_nargs=0
+_shtab_wb_cloud_agent_add_provider__h_nargs=0
+_shtab_wb_cloud_agent_add_provider___help_nargs=0
+_shtab_wb_cloud_agent_use_on_premise__h_nargs=0
+_shtab_wb_cloud_agent_use_on_premise___help_nargs=0
+_shtab_wb_cloud_agent_del_provider__h_nargs=0
+_shtab_wb_cloud_agent_del_provider___help_nargs=0
+_shtab_wb_cloud_agent_del_all_providers__h_nargs=0
+_shtab_wb_cloud_agent_del_all_providers___help_nargs=0
+_shtab_wb_cloud_agent_cloud_unbind__h_nargs=0
+_shtab_wb_cloud_agent_cloud_unbind___help_nargs=0
+_shtab_wb_cloud_agent_run_daemon__h_nargs=0
+_shtab_wb_cloud_agent_run_daemon___help_nargs=0
+_shtab_wb_cloud_agent_pos_0_nargs=A...
+_shtab_wb_cloud_agent__h_nargs=0
+_shtab_wb_cloud_agent___help_nargs=0
 
 
 # $1=COMP_WORDS[1]
@@ -95,7 +95,7 @@ _set_new_action() {
 #     hello="world"
 #     x="hello"
 #     ${!x} -> ${hello} -> "world"
-_shtab_wb() {
+_shtab_wb_cloud_agent() {
   local completing_word="${COMP_WORDS[COMP_CWORD]}"
   local previous_word="${COMP_WORDS[COMP_CWORD-1]}"
   local completed_positional_actions
@@ -109,7 +109,7 @@ _shtab_wb() {
   local sub_parsers
   COMPREPLY=()
 
-  local prefix=_shtab_wb
+  local prefix=_shtab_wb_cloud_agent
   local word_index=0
   local pos_only=0 # "--" delimiter not encountered yet
   _set_parser_defaults
@@ -180,4 +180,4 @@ _shtab_wb() {
   return 0
 }
 
-complete -F _shtab_wb wb-cloud-agent
+complete -F _shtab_wb_cloud_agent wb-cloud-agent
