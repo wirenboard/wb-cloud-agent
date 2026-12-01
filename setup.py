@@ -21,4 +21,5 @@ setup(
         "wb.cloud_agent.handlers",
         "wb.cloud_agent.services",
     ],
+    scripts=["wb-cloud-agent"],
 )

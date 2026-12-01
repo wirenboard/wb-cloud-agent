@@ -18,7 +18,7 @@ from wb.cloud_agent.mqtt import check_broker_url
 from wb.cloud_agent.utils import ConfigError
 
 
-def parse_args() -> Namespace:
+def get_parser() -> ArgumentParser:
     main_parser = ArgumentParser()
     main_parser.set_defaults(func=show_providers)
 
@@ -85,7 +85,7 @@ def parse_args() -> Namespace:
     )
     run_daemon_parser.set_defaults(func=run_daemon)
 
-    return main_parser.parse_args()
+    return main_parser
 
 
 def validate_url(value: str) -> str:
@@ -109,6 +109,10 @@ def validate_broker_url(value: str) -> str:
     except ValueError as exc:
         raise ArgumentTypeError(str(exc)) from exc
     return value
+
+
+def parse_args() -> Namespace:
+    return get_parser().parse_args()
 
 
 def main() -> int:
