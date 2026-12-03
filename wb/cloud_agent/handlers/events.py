@@ -6,6 +6,7 @@ from wb.cloud_agent.handlers.curl import do_curl
 from wb.cloud_agent.handlers.provider import unbind_provider
 from wb.cloud_agent.mqtt import MQTTCloudAgent
 from wb.cloud_agent.services.activation import update_activation_link
+from wb.cloud_agent.services.assistant import update_assistant_ssh_ca
 from wb.cloud_agent.services.diagnostics import fetch_diagnostics
 from wb.cloud_agent.services.metrics import update_metrics_config
 from wb.cloud_agent.services.tunnel import update_tunnel_config
@@ -17,10 +18,12 @@ HANDLERS = {
     "update_metrics_config": update_metrics_config,
     "fetch_diagnostics": fetch_diagnostics,
     "delete_provider": unbind_provider,
+    "update_assistant_ssh_ca": update_assistant_ssh_ca,
 }
 
 NON_CRITICAL_EVENTS = {
     "update_metrics_config",
+    "update_assistant_ssh_ca",
 }
 
 
