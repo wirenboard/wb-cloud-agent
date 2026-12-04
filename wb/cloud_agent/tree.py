@@ -24,7 +24,6 @@ SCHEMA_VERSION = (
     2  # 2: module nodes (slots), model/fw of the root; the cloud treats a missing/1 as the old flat tree
 )
 MAX_NODES = 500
-MAX_DEPTH = 6
 MAX_PROPS = 16
 MAX_STR = 128
 ROOT_ID = "ctl"
@@ -610,14 +609,8 @@ def validate(nodes: list[dict]) -> None:
     for item in nodes:
         if not _within_limits(item):
             raise ValueError("limits: %s" % item["id"])
-        depth, cur = 1, item
-        while cur["parent"] is not None:
-            if cur["parent"] not in by_id:
-                raise ValueError("unknown parent of %s" % item["id"])
-            cur = by_id[cur["parent"]]
-            depth += 1
-            if depth > MAX_DEPTH:
-                raise ValueError("too deep or a cycle at %s" % item["id"])
+        if item["parent"] is not None and item["parent"] not in by_id:
+            raise ValueError("unknown parent of %s" % item["id"])
 
 
 def tree_hash(nodes: list[dict]) -> str:

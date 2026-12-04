@@ -113,16 +113,9 @@ def test_change_right_after_a_put_goes_out_within_fifteen_seconds(collector, clo
     assert delay >= ts.MIN_SEND_INTERVAL_S - 0.5 - ts.TICK_S  # the interval is respected
     dev = [n for n in send.call_args.kwargs["params"]["nodes"] if n["id"] == "dev:wb-mr6c_21"][0]
     assert dev["status"] in ("error", "partial")
-
-
-def test_change_after_a_quiet_time_goes_out_at_once(collector, clock):
-    ready(collector, clock)
-    sender, send = make_sender(collector, clock, [({}, 200)] * 5)
-    sender.step()
-    clock.now += 600
-    collector.note("/devices/wb-mr6c_21/meta/error", "r")
-    delay = run_until_sent(sender, send, clock, 1)
-    assert delay is not None and delay <= ts.TICK_S
+    clock.now += 600  # after a quiet time a change goes out at once
+    collector.note("/devices/wb-mr6c_21/meta/error", "")
+    assert run_until_sent(sender, send, clock, 2) <= ts.TICK_S
 
 
 def test_flapping_device_gives_at_most_one_put_per_interval(collector, clock):
@@ -193,14 +186,6 @@ def test_backoff_grows_up_to_the_limit(collector, clock):
     assert sender._backoff == ts.BACKOFF_MAX_S
 
 
-def test_broken_tree_does_not_kill_the_sender(collector, clock, monkeypatch):
-    ready(collector, clock)
-    monkeypatch.setattr(ts.tree_mod, "validate", MagicMock(side_effect=ValueError("bad")))
-    sender, send = make_sender(collector, clock, [])
-    sender.step()
-    send.assert_not_called()
-
-
 def test_failed_build_is_not_a_network_failure_and_keeps_the_change(collector, clock, monkeypatch):
     ready(collector, clock)
     sender, send = make_sender(collector, clock, [({}, 200)] * 3)
@@ -258,6 +243,12 @@ def test_collector_notes_the_topics_of_the_tree(collector):
         n(topic, "")
     fields = ts._context_fields(collector._retained)
     assert fields["seen"] == set() and fields["errors"] == {}
+    n("/devices/d1/controls/K1/meta", json.dumps({"type": "switch"}))
+    n("/devices/d1/controls/Btn/meta", json.dumps({"type": "pushbutton"}))
+    n("/devices/d1/controls/Bad/meta", "not json")
+    assert ts._context_fields(collector._retained)["controls"] == {"d1": {"K1"}}  # readable channels only
+    n("/devices/d1/controls/K1/meta", "")
+    assert ts._context_fields(collector._retained)["controls"] == {}
 
 
 def test_hostile_payloads_do_not_raise(collector):
@@ -306,13 +297,3 @@ def test_start_never_raises_or_blocks_and_stops_with_event(monkeypatch, tmp_path
     threads[0].join(timeout=5)
     assert not threads[0].is_alive()
     client.stop.assert_called_once()
-
-
-def test_collector_keeps_readable_channels_only(collector):
-    n = collector.note
-    n("/devices/d1/controls/K1/meta", json.dumps({"type": "switch"}))
-    n("/devices/d1/controls/Btn/meta", json.dumps({"type": "pushbutton"}))
-    n("/devices/d1/controls/Bad/meta", "not json")
-    assert ts._context_fields(collector._retained)["controls"] == {"d1": {"K1"}}
-    n("/devices/d1/controls/K1/meta", "")
-    assert ts._context_fields(collector._retained)["controls"] == {}

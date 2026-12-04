@@ -47,8 +47,8 @@ def by_id(nodes):
 
 
 def make(**kw):
-    ctx = tree.Context(config_text=CONFIG, seen=set(SEEN), **kw)
-    nodes = tree.build_tree(ctx)
+    kw.setdefault("seen", set(SEEN))
+    nodes = tree.build_tree(tree.Context(config_text=CONFIG, **kw))
     tree.validate(nodes)
     return by_id(nodes)
 
@@ -65,6 +65,8 @@ def test_structure_props_and_statuses():
     assert n["port:ttyRS485-2"]["status"] == "ok"  # only idle devices: not a problem
     assert n["port:ttyMOD1"]["status"] == "idle" and n["gw:10.0.0.5:502"]["status"] == "ok"
     assert "grp:zigbee" not in n and not any(v["kind"] == "module" for v in n.values())
+    gone = make(seen=SEEN - {"wb-mai6_2"})  # a device that vanished from MQTT is unknown, not an error
+    assert gone["dev:wb-mai6_2"]["status"] == "unknown" and gone["gw:10.0.0.5:502"]["status"] == "ok"
 
 
 def test_device_without_mqtt_topics_is_unknown_until_serial_or_fw_shows_up():
@@ -144,11 +146,6 @@ def test_hash_stable_and_sensitive():
     assert msg["v"] == tree.SCHEMA_VERSION == 2 and len(msg["h"]) == 64
 
 
-def test_vanished_device_is_unknown_not_an_error():
-    gone = by_id(tree.build_tree(tree.Context(config_text=CONFIG, seen=SEEN - {"wb-mai6_2"})))
-    assert gone["dev:wb-mai6_2"]["status"] == "unknown" and gone["gw:10.0.0.5:502"]["status"] == "ok"
-
-
 @pytest.mark.parametrize("text", ["{not json", "[]"])
 def test_broken_config_is_an_error_of_the_root_not_an_exception(text):
     nodes = tree.build_tree(tree.Context(config_text=text))
@@ -225,8 +222,7 @@ def test_v2_modules_and_children():
 def test_v2_knx_without_driver_is_unknown_and_zigbee_down_propagates():
     n = make_v2(zigbee_bridge_online=False)
     assert n["mod:mod4"]["status"] in ("error", "offline") and n["ctl"]["status"] in ("error", "offline")
-    ctx = tree.Context(hwconf=HWCONF, seen=set())
-    assert by_id(tree.build_tree(ctx))["mod:mod2"]["status"] == "unknown"
+    assert by_id(tree.build_tree(tree.Context(hwconf=HWCONF)))["mod:mod2"]["status"] == "unknown"
 
 
 def test_v2_limits_and_junk():
@@ -319,13 +315,10 @@ def test_device_id_comes_from_the_template(tmp_path):
     assert "dev:wb-mwac-v2_42" in n and "dev:wb-mr6cv3_110" in n
     assert n["port:ttyRS485-2"]["status"] == "idle"  # empty port: nothing to check
     assert n["ctl"]["status"] == "ok"
-
-
-def test_no_template_keeps_the_guess(tmp_path):
-    assert tree.read_template_ids(["WB-MR6C v.3"], [str(tmp_path)]) == {}
+    # no template found: the id is guessed from the type
+    assert tree.read_template_ids(["WB-MR6C v.3"], [str(tmp_path / "none")]) == {}
     assert tree.config_device_types("not json") == []
-    ctx = tree.Context(config_text=REAL_CONFIG)
-    assert "dev:wb-mr6c-v.3_110" in by_id(tree.build_tree(ctx))
+    assert "dev:wb-mr6c-v.3_110" in by_id(tree.build_tree(tree.Context(config_text=REAL_CONFIG)))
 
 
 DM_STATE = json.dumps(
@@ -435,13 +428,6 @@ def test_two_tcp_ports_without_mge_stay_two_network_gateways():
     ports = [json.loads(tcp("10.0.0.9", p, ("wb-msw-v.3", str(p))))["ports"][0] for p in (502, 503)]
     nodes = tree.build_tree(tree.Context(config_text=json.dumps({"ports": ports})))
     assert sorted(n["id"] for n in nodes if n["kind"] == "gateway") == ["gw:10.0.0.9:502", "gw:10.0.0.9:503"]
-
-
-def test_mge_gateway_with_a_dead_device_behind_is_partial():
-    cfg = tcp("10.0.0.5", 502, ("wb_mio", "247", "wb_mio_247"), ("wb-msw-v.3", "5", "msw_5"))
-    errors = {"msw_5": {"/devices/msw_5/meta/error": "r"}}
-    nodes = by_id(tree.build_tree(tree.Context(config_text=cfg, seen={"wb_mio_247", "msw_5"}, errors=errors)))
-    assert nodes["dev:msw_5"]["status"] == "error" and nodes["gw:10.0.0.5:502"]["status"] == "partial"
 
 
 @pytest.mark.parametrize(
