@@ -305,8 +305,8 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
             self._fail(now, "%s" % exc)
 
     def _rebuild(self, now: float) -> None:
-        if self._message is None:
-            self._message = self.collector.build()
+        if self._message is None or self._generation != self.collector.generation:
+            self._message = self.collector.build()  # a new broker session: the old snapshot is stale
             return
         burst = self.collector.burst()
         if burst is None:

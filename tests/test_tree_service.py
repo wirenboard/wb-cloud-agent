@@ -163,6 +163,19 @@ def test_new_broker_session_sends_the_snapshot_again(collector, clock):
     assert send.call_count == 2
 
 
+def test_new_broker_session_sends_the_fresh_tree_not_the_old_one(collector, clock):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 200)] * 3)
+    sender.step()
+    clock.now += 60
+    collector.reset()
+    feed(collector, clock, ("/devices/wb-mr6c_21/meta", "{}"), ("/devices/wb-mr6c_21/controls/Serial", "999"))
+    sender.step()
+    assert send.call_count == 2
+    sent = send.call_args.kwargs["params"]["nodes"]
+    assert [n for n in sent if n["id"] == "dev:wb-mr6c_21"][0]["props"]["serial"] == "999"
+
+
 def test_old_cloud_404_is_not_an_error_and_is_retried_rarely(collector, clock, caplog):
     ready(collector, clock)
     sender, send = make_sender(collector, clock, [({}, 404), ({}, 200)])

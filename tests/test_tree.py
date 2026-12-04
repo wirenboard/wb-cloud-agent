@@ -336,6 +336,7 @@ def test_readers(tmp_path):
     (boards / "b.conf").write_text("garbage")
     assert tree.read_slot_titles(str(boards)) == {"mod1": "Internal slot 1"}
 
+
 def test_v2_unknown_module_does_not_make_the_root_unknown():
     n = make_v2()
     assert n["mod:wbc"]["status"] == "unknown" and n["ctl"]["status"] == "ok"
@@ -568,3 +569,42 @@ def test_two_tcp_ports_without_mge_stay_two_network_gateways():
     nodes = tree.build_tree(tree.Context(config_text=cfg))
     assert sorted(n["id"] for n in nodes if n["kind"] == "gateway") == ["gw:10.0.0.9:502", "gw:10.0.0.9:503"]
     assert not [n for n in nodes if n["id"].startswith("bus:")]
+
+
+def test_mge_gateway_with_a_dead_device_behind_is_partial():
+    cfg = json.dumps(
+        {
+            "ports": [
+                {
+                    "address": "10.0.0.5",
+                    "port": 502,
+                    "devices": [
+                        {"device_type": "wb_mio", "slave_id": "247", "id": "wb_mio_247"},
+                        {"device_type": "wb-msw-v.3", "slave_id": "5", "id": "msw_5"},
+                    ],
+                }
+            ]
+        }
+    )
+    ctx = tree.Context(
+        config_text=cfg, seen={"wb_mio_247", "msw_5"}, errors={"msw_5": {"/devices/msw_5/meta/error": "r"}}
+    )
+    nodes = by_id(tree.build_tree(ctx))
+    assert nodes["dev:msw_5"]["status"] == "error"
+    assert nodes["gw:10.0.0.5:502"]["status"] == "partial"
+
+
+def test_a_node_over_the_limits_is_dropped_not_the_whole_tree(monkeypatch):
+    fat = tree.node("fat", "device", "ctl", "x", **{"p%d" % i: i for i in range(tree.MAX_PROPS + 1)})
+    monkeypatch.setattr(tree, "COLLECTORS", [lambda _ctx: [fat, tree.node("ok", "device", "ctl", "y")]])
+    nodes = tree.build_tree(tree.Context())
+    tree.validate(nodes)
+    assert sorted(n["id"] for n in nodes) == ["ctl", "ok"]
+
+
+def test_a_failing_collector_is_skipped(monkeypatch):
+    def broken(_ctx):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(tree, "COLLECTORS", [broken, lambda _ctx: [tree.node("ok", "device", "ctl", "y")]])
+    assert [n["id"] for n in tree.build_tree(tree.Context())] == ["ctl", "ok"]

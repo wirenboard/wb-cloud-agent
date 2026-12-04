@@ -13,6 +13,7 @@ children are bad, ``partial`` if some are bad or partial, otherwise ``ok``; the 
 import glob
 import hashlib
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -253,6 +254,118 @@ def _template_device_id(ctx: Context, dtype: str, sid: Optional[int]) -> str:
     return default_device_id(dtype, sid)
 
 
+def _tcp_gateway(port: dict, enabled: bool, ids: _Ids) -> Tuple[dict, str]:
+    """The node of a TCP gateway and the ``host:port`` that wb-device-manager calls its path."""
+    addr = "%s:%s" % (_s(port.get("address")), _s(port.get("port")))
+    raw_devs = port.get("devices") if isinstance(port.get("devices"), list) else []
+    mge = port.get("connected_to_mge") is True or any(
+        isinstance(d, dict) and d.get("device_type") in MGE_TYPES for d in raw_devs
+    )
+    props = {
+        "address": _s(port.get("address")),
+        "port": port.get("port"),
+        "enabled": enabled,
+        "mge": mge,
+        "modbus_tcp": port.get("port_type") == "modbus tcp",
+    }
+    name = "WB-MGE" if mge else "TCP " + addr  # MGE: the address is shown once, as the hint of the node
+    return node(ids.get("gw:" + addr), "gateway", ROOT_ID, name, None if enabled else "idle", **props), addr
+
+
+def _serial_port(port: dict, enabled: bool, ids: _Ids, ctx: Context) -> Tuple[Optional[dict], str]:
+    """The node of a serial port (``None``: nothing to show) and its basename."""
+    path = _s(port.get("path"))
+    base = path.rsplit("/", 1)[-1] or "port"
+    props = {"path": path, "enabled": enabled}
+    for src, dst in (
+        ("baud_rate", "baud"),
+        ("parity", "parity"),
+        ("data_bits", "data_bits"),
+        ("stop_bits", "stop_bits"),
+    ):
+        if src in port:
+            props[dst] = port[src]
+    has_devices = isinstance(port.get("devices"), list) and bool(port["devices"])
+    mod = re.match(r"^ttyMOD(\d+)$", base)
+    if (
+        mod
+        and not enabled
+        and not has_devices
+        and isinstance(ctx.hwconf, dict)
+        and "mod" + mod.group(1) not in ctx.hwconf
+    ):
+        return None, base  # a disabled empty port of a slot with no module: nothing to show
+    # a port without devices has nothing to check: not "unknown"
+    status = None if enabled and has_devices else "idle"
+    return node(ids.get("port:" + base), "port", ROOT_ID, _port_name(base), status, **props), base
+
+
+def _device_props(dev: dict, dtype: str, sid: Optional[int], known: Optional[dict]) -> dict:
+    props = {
+        "slave_id": sid,
+        "device_type": dtype,
+        "model": model_of(dtype),
+        "enabled": dev["enabled"],
+        "device_id": dev["device_id"],
+    }
+    for key in ("serial", "fw", "err"):
+        if dev[key]:
+            props[key] = dev[key]
+    if known and known.get("errors"):
+        props["dm_errors"] = known["errors"]
+    return props
+
+
+def _port_devices(
+    ctx: Context, port: dict, enabled: bool, base: str, port_node: dict, ids: _Ids
+) -> List[dict]:
+    """Nodes of the devices of one port; ``late`` of the port counts devices whose poll period is missed."""
+    devices = port.get("devices")
+    gateway = port_node if port_node["kind"] == "gateway" else None
+    out: List[dict] = []
+    poll_late = 0
+    for raw in devices if isinstance(devices, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        dtype = _s(raw.get("device_type") or raw.get("template") or "")
+        sid = _slave_id(raw.get("slave_id"))
+        did = _s(raw.get("id")) or _template_device_id(ctx, dtype, sid)
+        err, health, late = device_health(ctx, did)
+        poll_late += 1 if late else 0
+        dev = {
+            "device_id": did,
+            "enabled": enabled and raw.get("enabled", True) is not False,
+            "serial": cached_serial(ctx.cache, did),
+            "fw": _cached(ctx.cache, did, FW_CONTROL),
+            "err": err,
+            "health": health,
+        }
+        known = ctx.dm_devices.get((base, sid))
+        if known:
+            dev["fw"] = dev["fw"] or known.get("fw", "")
+        props = _device_props(dev, dtype, sid, known)
+        if gateway is not None and dtype in MGE_TYPES:
+            del props["enabled"]  # the gateway has its own
+            gateway["props"].update({k: v for k, v in props.items() if v is not None})
+            if enabled:
+                gateway["status"] = _device_status(dev, ctx)
+            continue
+        title = _s(raw.get("name")) or props["model"] or did
+        # the address is already in props["slave_id"]: the UI adds it in the language of the page
+        out.append(
+            node(ids.get("dev:" + did), "device", port_node["id"], title, _device_status(dev, ctx), **props)
+        )
+    if poll_late:
+        port_node["props"]["late"] = poll_late  # the bus is too slow
+    if (
+        gateway is not None
+        and gateway.get("status") == "ok"
+        and any(n["status"] in BAD + ("partial",) for n in out)
+    ):
+        gateway["status"] = "partial"  # the gateway answers, but something behind it does not
+    return out
+
+
 def _modbus_collector(ctx: Context) -> List[dict]:
     """Serial ports and TCP gateways of the wb-mqtt-serial config with their devices."""
     if not ctx.config_text:
@@ -268,110 +381,14 @@ def _modbus_collector(ctx: Context) -> List[dict]:
         if not isinstance(port, dict):
             continue
         enabled = port.get("enabled", True) is not False
-        is_tcp = port.get("port_type") in ("tcp", "modbus tcp") or "address" in port
-        gateway = None
-        if is_tcp:
-            addr = "%s:%s" % (_s(port.get("address")), _s(port.get("port")))
-            pid = ids.get("gw:" + addr)
-            props = {"address": _s(port.get("address")), "port": port.get("port"), "enabled": enabled}
-            raw_devs = port.get("devices") if isinstance(port.get("devices"), list) else []
-            props["mge"] = port.get("connected_to_mge") is True or any(
-                isinstance(d, dict) and d.get("device_type") in MGE_TYPES for d in raw_devs
-            )
-            base = addr  # wb-device-manager gives a TCP gateway as port.path = "host:port"
-            props["modbus_tcp"] = port.get("port_type") == "modbus tcp"
-            name = (
-                "WB-MGE" if props["mge"] else "TCP " + addr
-            )  # MGE: the address is shown once, as the hint of the node
-            gateway = node(pid, "gateway", ROOT_ID, name, None if enabled else "idle", **props)
-            out.append(gateway)
+        if port.get("port_type") in ("tcp", "modbus tcp") or "address" in port:
+            port_node, base = _tcp_gateway(port, enabled, ids)  # dm gives a TCP gateway as path "host:port"
         else:
-            path = _s(port.get("path"))
-            base = path.rsplit("/", 1)[-1] or "port"
-            pid = ids.get("port:" + base)
-            props = {"path": path, "enabled": enabled}
-            for src, dst in (
-                ("baud_rate", "baud"),
-                ("parity", "parity"),
-                ("data_bits", "data_bits"),
-                ("stop_bits", "stop_bits"),
-            ):
-                if src in port:
-                    props[dst] = port[src]
-            has_devices = isinstance(port.get("devices"), list) and bool(port["devices"])
-            mod = re.match(r"^ttyMOD(\d+)$", base)
-            if (
-                mod
-                and not enabled
-                and not has_devices
-                and isinstance(ctx.hwconf, dict)
-                and "mod" + mod.group(1) not in ctx.hwconf
-            ):
-                continue  # a disabled empty port of a slot with no module: nothing to show
-            # a port without devices has nothing to check: not "unknown"
-            out.append(
-                node(
-                    pid,
-                    "port",
-                    ROOT_ID,
-                    _port_name(base),
-                    None if enabled and has_devices else "idle",
-                    **props
-                )
-            )
-        devices = port.get("devices")
-        port_node = gateway if gateway is not None else out[-1]
-        poll_late = 0
-        for raw in devices if isinstance(devices, list) else []:
-            if not isinstance(raw, dict):
+            port_node, base = _serial_port(port, enabled, ids, ctx)
+            if port_node is None:
                 continue
-            dtype = _s(raw.get("device_type") or raw.get("template") or "")
-            sid = _slave_id(raw.get("slave_id"))
-            did = _s(raw.get("id")) or _template_device_id(ctx, dtype, sid)
-            err, health, late = device_health(ctx, did)
-            poll_late += 1 if late else 0
-            dev = {
-                "device_id": did,
-                "enabled": enabled and raw.get("enabled", True) is not False,
-                "serial": cached_serial(ctx.cache, did),
-                "fw": _cached(ctx.cache, did, FW_CONTROL),
-                "err": err,
-                "health": health,
-            }
-            known = ctx.dm_devices.get((base, sid))
-            if known:
-                dev["fw"] = dev["fw"] or known.get("fw", "")
-            model = model_of(dtype)
-            if gateway is not None and dtype in MGE_TYPES:
-                # the device of the gateway itself is the gateway: its data go to the gateway node, children are only what is behind it
-                gprops = gateway["props"]
-                gprops.update({"slave_id": sid, "device_type": dtype, "model": model, "device_id": did})
-                for key in ("serial", "fw", "err"):
-                    if dev[key]:
-                        gprops[key] = dev[key]
-                if known and known.get("errors"):
-                    gprops["dm_errors"] = known["errors"]
-                gateway["props"] = {k: v for k, v in gprops.items() if v is not None}
-                if enabled:
-                    gateway["status"] = _device_status(dev, ctx)
-                continue
-            dprops = {
-                "slave_id": sid,
-                "device_type": dtype,
-                "model": model,
-                "enabled": dev["enabled"],
-                "device_id": did,
-            }
-            for key in ("serial", "fw", "err"):
-                if dev[key]:
-                    dprops[key] = dev[key]
-            if known and known.get("errors"):
-                dprops["dm_errors"] = known["errors"]
-            title = _s(raw.get("name")) or model or did
-            # the address is already in props["slave_id"]: the UI adds it in the language of the page
-            out.append(node(ids.get("dev:" + did), "device", pid, title, _device_status(dev, ctx), **dprops))
-        if poll_late:
-            port_node["props"]["late"] = poll_late  # devices whose poll period is missed: the bus is too slow
+        out.append(port_node)
+        out.extend(_port_devices(ctx, port, enabled, base, port_node, ids))
     return out
 
 
@@ -588,15 +605,24 @@ def build_tree(ctx: Context) -> List[dict]:
     root_props = _controller_props(ctx) if ctx.hwconf is not None else {}
     nodes = [node(ROOT_ID, "controller", None, ctx.name, **root_props)]
     for collect in COLLECTORS:
-        nodes.extend(collect(ctx))
+        try:
+            nodes.extend(collect(ctx))
+        except Exception:  # pylint:disable=broad-exception-caught
+            if collect is _modbus_collector:
+                raise  # a broken wb-mqtt-serial config is reported, not hidden
+            logging.exception("device tree: %s failed, its nodes are skipped", collect.__name__)
     _attach_to_modules(nodes)
-    nodes = nodes[:MAX_NODES]
+    nodes = [n for n in nodes[:MAX_NODES] if _within_limits(n)]  # one bad node must not drop the whole tree
     ids = {n["id"] for n in nodes}
     nodes = [
         n for n in nodes if n["parent"] is None or n["parent"] in ids
     ]  # a cut-off parent drops its children
     compute_statuses(nodes)
     return nodes
+
+
+def _within_limits(item: dict) -> bool:
+    return len(item["id"]) <= MAX_STR and len(item["name"]) <= MAX_STR and len(item["props"]) <= MAX_PROPS
 
 
 def validate(nodes: List[dict]) -> None:
@@ -610,7 +636,7 @@ def validate(nodes: List[dict]) -> None:
     if len(roots) != 1:
         raise ValueError("need exactly one root")
     for item in nodes:
-        if len(item["id"]) > MAX_STR or len(item["name"]) > MAX_STR or len(item["props"]) > MAX_PROPS:
+        if not _within_limits(item):
             raise ValueError("limits: %s" % item["id"])
         depth, cur = 1, item
         while cur["parent"] is not None:
