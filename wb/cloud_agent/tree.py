@@ -798,8 +798,23 @@ HEALTH_TOPICS = {
 }
 
 
-def health_from_topics(values: Dict[str, str]) -> Dict[str, object]:
-    """Controller card numbers from the controller's own topics (wb-mqtt-metrics, hwmon); same rounding as read_health."""
+HEALTH_HYSTERESIS = (
+    1.0  # units beyond the half-step before a rounded value moves; stops flapping on a bucket edge
+)
+
+
+def _bucket(raw: float, prev: Optional[object]) -> int:
+    """Round to 5, but keep the previous bucket while the raw value is within half a step + hysteresis of it."""
+    if isinstance(prev, int) and abs(raw - prev) < 2.5 + HEALTH_HYSTERESIS:
+        return prev
+    return 5 * round(raw / 5)
+
+
+def health_from_topics(values: Dict[str, str], prev: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+    """Controller card numbers from the controller's own topics (wb-mqtt-metrics, hwmon); rounded to 5.
+
+    `prev` is the result of the previous call: a value close to the old bucket edge keeps the old bucket."""
+    prev = prev or {}
 
     def num(key: str) -> Optional[float]:
         try:
@@ -810,13 +825,13 @@ def health_from_topics(values: Dict[str, str]) -> Dict[str, object]:
     health: Dict[str, object] = {}
     used, total = num("ram_used"), num("ram_total")
     if used is not None and total:
-        health["mem_pct"] = 5 * round(100 * used / total / 5)
+        health["mem_pct"] = _bucket(100 * used / total, prev.get("mem_pct"))
     used, total = num("root_used"), num("root_total")
     if used is not None and total:
-        health["disk_pct"] = 5 * round(100 * used / total / 5)
+        health["disk_pct"] = _bucket(100 * used / total, prev.get("disk_pct"))
     temp = num("board_temp")
     if temp is not None:
-        health["temp_c"] = 5 * round(temp / 5)
+        health["temp_c"] = _bucket(temp, prev.get("temp_c"))
     return health
 
 

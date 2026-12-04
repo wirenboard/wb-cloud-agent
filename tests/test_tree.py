@@ -664,3 +664,16 @@ def test_two_tcp_ports_without_mge_stay_two_network_gateways():
     nodes = tree.build_tree(tree.Context(config_text=cfg))
     assert sorted(n["id"] for n in nodes if n["kind"] == "gateway") == ["gw:10.0.0.9:502", "gw:10.0.0.9:503"]
     assert not [n for n in nodes if n["id"].startswith("bus:")]
+
+
+def test_health_does_not_flap_on_a_bucket_edge():
+    base = {"ram_total": "1000", "ram_used": "400", "board_temp": "42.0"}
+    first = tree.health_from_topics(base)
+    assert first["temp_c"] == 40
+    # 42.6 rounds to 45 on its own, but is within the hysteresis of the current bucket
+    edge = tree.health_from_topics({**base, "board_temp": "42.6"}, first)
+    assert edge["temp_c"] == 40
+    assert tree.health_from_topics({**base, "board_temp": "42.4"}, edge)["temp_c"] == 40
+    # a real move leaves the bucket
+    assert tree.health_from_topics({**base, "board_temp": "43.6"}, edge)["temp_c"] == 45
+    assert tree.health_from_topics({**base, "board_temp": "36.0"}, edge)["temp_c"] == 35
