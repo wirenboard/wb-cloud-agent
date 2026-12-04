@@ -1,14 +1,14 @@
 """Device tree of the controller: ports, gateways, devices, ZigBee.
 
 Pure functions, no MQTT or network access: the caller passes the wb-mqtt-serial config text and caches of the
-retained topics. Every source of nodes is a *collector*: ``collector(ctx) -> list of nodes`` (a node is a dict with
-``id``, ``kind``, ``parent``, ``name``, ``props`` and optionally ``status``); a new source (DALI, ...) is one more
-function in ``COLLECTORS``. Nodes without ``status`` (ports, gateways, groups, the root) get it from their children.
-Statuses: ``ok``, ``partial``, ``unknown``, ``error`` (a device that does not answer), ``offline`` (a gateway or
-the controller itself that does not answer) and ``idle`` (not polled on purpose, never counted as bad). A container
-is ``unknown`` without children, ``ok`` if all children are idle, ``error`` (``offline`` for a gateway) if all active
-children are bad, ``partial`` if some are bad or partial, otherwise ``ok``; the root takes the worst child
-(but is ``error`` where the child is ``offline``: it answers itself).
+retained topics. Every source of nodes is a *collector*: ``collector(ctx) -> list of nodes`` (a node is a dict
+with ``id``, ``kind``, ``parent``, ``name``, ``props`` and optionally ``status``); a new source (DALI, ...) is
+one more function in ``COLLECTORS``. Nodes without ``status`` (ports, gateways, groups, the root) get it from
+their children. Statuses: ``ok``, ``partial``, ``unknown``, ``error`` (a device that does not answer),
+``offline`` (a gateway or the controller itself that does not answer) and ``idle`` (not polled on purpose,
+never counted as bad). A container is ``unknown`` without children, ``ok`` if all children are idle, ``error``
+(``offline`` for a gateway) if all active children are bad, ``partial`` if some are bad or partial, otherwise
+``ok``; the root takes the worst child (but is ``error`` where the child is ``offline``: it answers itself).
 """
 
 import glob
@@ -51,10 +51,8 @@ class Context:
     zigbee_devices: Optional[list] = None  # parsed zigbee2mqtt/bridge/devices, None = no zigbee
     zigbee_available: dict[str, bool] = field(default_factory=dict)  # friendly_name -> availability
     zigbee_bridge_online: Optional[bool] = None
-    name: str = "Controller"
-    hwconf: Optional[dict] = (
-        None  # parsed /etc/wb-hardware.conf (slot -> {"module": ...}); None = no schema v2 data
-    )
+    # parsed /etc/wb-hardware.conf (slot -> {"module": ...}); None = no schema v2 data
+    hwconf: Optional[dict] = None
     slot_titles: dict[str, str] = field(
         default_factory=dict
     )  # slot_id -> "Internal slot 1" from the board files
@@ -103,35 +101,12 @@ FW_CONTROL = "FW Version"
 ERR_LETTERS = "rwp"  # meta/error of wb-mqtt-serial: r = read, w = write, p = poll period missed
 
 
+_COMMENT_RE = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', re.S)
+
+
 def strip_comments(text: str) -> str:
     """Remove // and /* */ comments outside of string literals."""
-    out: list[str] = []
-    i, n = 0, len(text)
-    in_str = False
-    while i < n:
-        ch = text[i]
-        if in_str:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(text[i + 1])
-                i += 1
-            elif ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-            out.append(ch)
-        elif text.startswith("//", i):
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        elif text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            i = n if end < 0 else end + 2
-            continue
-        else:
-            out.append(ch)
-        i += 1
-    return "".join(out)
+    return _COMMENT_RE.sub(lambda m: m.group(1) or "", text)
 
 
 def _slave_id(value) -> Optional[int]:
@@ -247,7 +222,7 @@ def _device_status(dev: dict, ctx: Context) -> str:
 
 
 def _template_device_id(ctx: Context, dtype: str, sid: Optional[int]) -> str:
-    """wb-mqtt-serial names the MQTT device ``<device.id of the template>_<slave_id>``; no template - guess from the type."""
+    """The MQTT device is ``<template device.id>_<slave_id>``; without a template guess from the type."""
     prefix = ctx.template_ids.get(dtype)
     if prefix:
         return "%s_%s" % (prefix, sid if sid is not None else "")
@@ -317,7 +292,7 @@ def _device_props(dev: dict, dtype: str, sid: Optional[int], known: Optional[dic
 
 
 def _gateway_status(own: str, children: list[str]) -> str:
-    """The gateway answers (``own``) and may have dead devices behind it; each of the two can hide the other."""
+    """The gateway answers (``own``) and may have dead devices behind it; either can hide the other."""
     behind = _aggregate(children, "gateway")
     if own in BAD or own == "partial":
         return own if own in BAD else "partial"
@@ -389,7 +364,7 @@ def _modbus_collector(ctx: Context) -> list[dict]:
 
 
 def parse_dm_state(payload: str) -> dict[tuple[str, int], dict]:
-    """/wb-device-manager/state -> {(port basename, slave_id): {"fw": "1.21.3", "errors": "text"}}; junk gives {}."""
+    """/wb-device-manager/state -> {(port basename, slave_id): {"fw": ..., "errors": ...}}; {} on junk."""
     try:
         data = json.loads(payload)
     except ValueError:
@@ -565,7 +540,7 @@ def _aggregate(children: list[str], kind: str) -> str:
 
 
 def _root_status(children: list[str]) -> str:
-    """The worst child, but the controller answers, so a dead gateway or ZigBee makes it ``error``, not ``offline``."""
+    """The worst child; the controller itself answers, so a dead gateway or ZigBee makes it ``error``."""
     present = [c for c in children if c != "idle"]
     worst = next((level for level in SEVERITY if level in present), "ok" if children else "unknown")
     return "error" if worst == "offline" else worst
@@ -597,9 +572,9 @@ def compute_statuses(nodes: list[dict]) -> None:
 
 
 def build_tree(ctx: Context) -> list[dict]:
-    """The flat list of nodes (root first). A broken collector is skipped, except a broken wb-mqtt-serial config."""
+    """The flat list of nodes (root first). A broken collector is skipped, a broken serial config is not."""
     root_props = _controller_props(ctx) if ctx.hwconf is not None else {}
-    nodes = [node(ROOT_ID, "controller", None, ctx.name, **root_props)]
+    nodes = [node(ROOT_ID, "controller", None, "Controller", **root_props)]
     for collect in COLLECTORS:
         try:
             nodes.extend(collect(ctx))
@@ -655,7 +630,7 @@ def tree_message(nodes: list[dict]) -> dict:
 
 
 def read_template_ids(dtypes, dirs=TEMPLATE_DIRS) -> dict[str, str]:
-    """device_type -> ``device.id`` for the wanted types, from the wb-mqtt-serial templates (only files that mention a type are parsed)."""
+    """device_type -> ``device.id`` for the wanted types, from the serial templates (only matching files)."""
     wanted = {t for t in dtypes if t}
     found: dict[str, str] = {}
     for directory in dirs:
@@ -689,7 +664,7 @@ def config_device_types(config_text: str) -> list[str]:
 
 
 def read_hwconf(path: str = HWCONF_PATH) -> Optional[dict]:
-    """/etc/wb-hardware.conf as a dict; a missing/broken file is ``None`` (the old flat tree), not an error."""
+    """/etc/wb-hardware.conf as a dict; ``None`` if missing or broken (the old flat tree)."""
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -699,7 +674,7 @@ def read_hwconf(path: str = HWCONF_PATH) -> Optional[dict]:
 
 
 def read_slot_titles(boards_dir: str = BOARDS_DIR) -> dict[str, str]:
-    """slot_id -> title from the board files; the first board that names a slot wins (titles are the same across boards)."""
+    """slot_id -> title from the board files; the first board that names a slot wins."""
     titles: dict[str, str] = {}
     for path in sorted(glob.glob(os.path.join(boards_dir, "*.conf"))):
         try:
@@ -713,22 +688,22 @@ def read_slot_titles(boards_dir: str = BOARDS_DIR) -> dict[str, str]:
     return titles
 
 
-def read_fw_version(path: str = FW_VERSION_PATH) -> str:
-    """Firmware build stamp of the controller (/etc/wb-fw-version, one line); empty when missing or not printable."""
+def _read_line(path: str, limit: int) -> str:
+    """Start of a small text file, empty when it is missing."""
     try:
         with open(path, "rb") as fh:
-            raw = fh.read(100)
+            raw = fh.read(limit)
     except OSError:
         return ""
-    text = raw.decode("utf-8", "replace").strip()
+    return raw.decode("utf-8", "replace").strip()
+
+
+def read_fw_version(path: str = FW_VERSION_PATH) -> str:
+    """Firmware build stamp of the controller (/etc/wb-fw-version, one line); empty when not printable."""
+    text = _read_line(path, 100)
     return text[:36] if text.isprintable() and "\n" not in text else ""
 
 
 def read_model(path: str = MODEL_PATH) -> str:
     """Board model from the device tree (a NUL-terminated string); empty when unknown."""
-    try:
-        with open(path, "rb") as fh:
-            raw = fh.read(200)
-    except OSError:
-        return ""
-    return raw.split(b"\0")[0].decode("utf-8", "replace").strip()[:64]
+    return _read_line(path, 200).split("\0")[0].strip()[:64]

@@ -47,7 +47,7 @@ def by_id(nodes):
 
 
 def make(**kw):
-    ctx = tree.Context(config_text=CONFIG, seen=set(SEEN), name="WB 8", **kw)
+    ctx = tree.Context(config_text=CONFIG, seen=set(SEEN), **kw)
     nodes = tree.build_tree(ctx)
     tree.validate(nodes)
     return by_id(nodes)
@@ -197,9 +197,7 @@ def make_v2(**kw):
     kw.setdefault("zigbee_available", {"lamp": True})
     kw.setdefault("zigbee_bridge_online", True)
     kw.setdefault("slot_titles", {"mod1": "Internal slot 1"})
-    ctx = tree.Context(
-        config_text=CONFIG, seen=set(SEEN) | {"knx", "zigbee2mqtt"}, name="WB 8", fw="8.5.1", **kw
-    )
+    ctx = tree.Context(config_text=CONFIG, seen=set(SEEN) | {"knx", "zigbee2mqtt"}, fw="8.5.1", **kw)
     nodes = tree.build_tree(ctx)
     tree.validate(nodes)
     return by_id(nodes)
@@ -298,7 +296,7 @@ REAL_CONFIG = json.dumps(
 
 
 def write_templates(tmp_path):
-    # real wb-mqtt-serial templates: file names and ``device.id`` differ from ``device_type`` (shortened fixtures)
+    # real wb-mqtt-serial templates: file names and ``device.id`` differ from ``device_type``
     (tmp_path / "config-wb-mwac2_ver2.json").write_text(
         '{"device_type": "WB-MWAC-v2 ver2", "device": {"id": "wb-mwac-v2", "name": "x"}}'
     )

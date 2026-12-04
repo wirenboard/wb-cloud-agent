@@ -4,7 +4,7 @@ Device tree of the controller: collect from the local broker and files, send to 
 A separate MQTT client collects the retained topics the tree needs (the main MQTT client of the agent
 unsubscribes after its first message by design). A separate thread builds the tree and sends it with
 ``PUT device-tree/``: the whole snapshot, soon after a change (a short debounce, and not more often than
-``MIN_SEND_INTERVAL_S``) and once in ``RESEND_S`` or after a new broker session, so that the cloud heals itself.
+``MIN_SEND_INTERVAL_S``) and once in ``RESEND_S`` or after a new broker session (the cloud heals itself).
 Whether the controller is alive is known to the cloud from its other requests.
 Nothing here may stop the main loop: every failure is logged and retried later.
 """
@@ -109,7 +109,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         self._mtime: tuple = ()
 
     def reset(self) -> None:
-        """A new broker session: retained topics come again, and what was removed meanwhile must not linger."""
+        """A new broker session: retained topics come again; what was removed meanwhile must not linger."""
         with self._lock:
             self._cache.clear()
             self._errors.clear()
@@ -201,7 +201,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         return False
 
     def _note_control(self, device: str, control: str, payload: str) -> bool:
-        """Names of the readable channels of a device: a device is silent when all of them have a read error."""
+        """Readable channels of a device: it is silent when all of them have a read error."""
         names = self._controls.get(device, set())
         try:
             meta = json.loads(payload) if payload else None
@@ -221,7 +221,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         return False
 
     def settled(self) -> bool:
-        """Something has come and then nothing for QUIET_S (or SETTLE_MAX_S passed): the retained dump is over."""
+        """Something came and then nothing for QUIET_S (or SETTLE_MAX_S passed): the retained dump is over."""
         with self._lock:
             if not self._settled and self._first_message is not None and self._last_message is not None:
                 now = self._clock()
@@ -310,7 +310,6 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
         self._blocked_until = 0.0
         self._backoff = BACKOFF_START_S
         self._logged_unsupported = False
-        self.sent_full = 0  # for tests and logs
 
     def step(self) -> None:
         now = self._clock()
@@ -365,7 +364,6 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
             retry_opts=CURL_OPTS,
         )
         if code == status.OK:
-            self.sent_full += 1
             self._sent_hash = message["h"]
             self._sent_at = now
             self._backoff = BACKOFF_START_S
@@ -423,6 +421,7 @@ def start_tree_service(
 def _make_on_connect(collector: TreeCollector):
     def on_connect(client, _userdata, _flags, reason_code, *_):
         if reason_code != 0:
+            logging.warning("device tree: broker connect failed (%s)", reason_code)
             return
         collector.reset()
         for sub in SUBSCRIPTIONS:

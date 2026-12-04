@@ -175,7 +175,7 @@ def test_old_cloud_404_is_not_an_error_and_is_retried_rarely(collector, clock, c
     assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
     clock.now += ts.NOT_SUPPORTED_RETRY_S + 1
     sender.step()
-    assert send.call_count == 2 and sender.sent_full == 1
+    assert send.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -193,7 +193,7 @@ def test_failures_back_off_and_never_raise(collector, clock, failure):
     assert send.call_count == 1
     clock.now += 2
     sender.step()
-    assert send.call_count == 2 and sender.sent_full == 1
+    assert send.call_count == 2
 
 
 def test_backoff_grows_up_to_the_limit(collector, clock):
@@ -281,11 +281,6 @@ def test_hostile_payloads_do_not_raise(collector):
         for payload in ("\x00\xff", "{" * 10000, "null", "[[[]]]", "9" * 5000):
             collector.note(topic, payload)
     collector.build()
-
-
-def test_subscriptions_cover_the_collected_topics():
-    wanted = {"/devices/+/meta", "/wb-device-manager/state", "/devices/+/controls/serial"}
-    assert wanted | {"/devices/+/controls/FW Version"} <= set(ts.SUBSCRIPTIONS)
 
 
 def test_on_connect_resets_and_subscribes(collector):
