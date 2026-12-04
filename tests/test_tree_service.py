@@ -312,3 +312,13 @@ def test_start_does_not_block_and_stops_with_event(monkeypatch, tmp_path):
     threads[0].join(timeout=5)
     assert not threads[0].is_alive()
     client.stop.assert_called_once()
+
+
+def test_collector_keeps_readable_channels_only(collector):
+    n = collector.note
+    n("/devices/d1/controls/K1/meta", json.dumps({"type": "switch"}))
+    n("/devices/d1/controls/Btn/meta", json.dumps({"type": "pushbutton"}))
+    n("/devices/d1/controls/Bad/meta", "not json")
+    assert collector._controls == {"d1": {"K1"}}
+    n("/devices/d1/controls/K1/meta", "")
+    assert collector._controls == {}

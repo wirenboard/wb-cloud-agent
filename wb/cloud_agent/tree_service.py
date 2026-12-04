@@ -36,6 +36,8 @@ TICK_S = 2.0
 CONFIG_PATH = "/etc/wb-mqtt-serial.conf"
 
 META_TOPIC_RE = re.compile(r"^/devices/([^/]+)/meta$")
+CONTROL_META_RE = re.compile(r"^/devices/([^/]+)/controls/([^/]+)/meta$")
+MAX_CONTROLS_PER_DEVICE = 512
 ERROR_TOPIC_RE = re.compile(r"^/devices/([^/]+)/(?:controls/[^/]+/)?meta/error$")
 VALUE_TOPIC_RE = re.compile(r"^/devices/[^/]+/controls/[^/]+$")
 ZIGBEE_AVAIL_RE = re.compile("^" + re.escape(tree_mod.ZIGBEE_BRIDGE_PREFIX) + r"/(.+)/availability$")
@@ -49,6 +51,7 @@ SUBSCRIPTIONS = (
     "/devices/+/meta",
     "/devices/+/meta/error",
     "/devices/+/controls/+/meta/error",
+    "/devices/+/controls/+/meta",
     *("/devices/+" + suffix for suffix in VALUE_SUFFIXES),
     ZIGBEE_BRIDGE_DEVICES,
     ZIGBEE_BRIDGE_STATE,
@@ -80,6 +83,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         self._lock = threading.Lock()
         self._cache: Dict[str, str] = {}
         self._errors: Dict[str, Dict[str, str]] = {}
+        self._controls: Dict[str, set] = {}  # device id -> readable channels (push buttons are not)
         self._seen: set = set()
         self._sys: Dict[str, str] = {}
         self._health: Dict[str, object] = {}
@@ -102,6 +106,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         with self._lock:
             self._cache.clear()
             self._errors.clear()
+            self._controls.clear()
             self._seen.clear()
             self._sys.clear()
             self._health = {}
@@ -138,6 +143,9 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
             else:
                 self._seen.add(meta.group(1))
             return len(self._seen) != before
+        ctl = CONTROL_META_RE.match(topic)
+        if ctl is not None:
+            return self._note_control(ctl.group(1), ctl.group(2), payload)
         err = ERROR_TOPIC_RE.match(topic)
         if err is not None:
             errs = self._errors.setdefault(err.group(1), {})
@@ -195,6 +203,26 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
             return changed
         return False
 
+    def _note_control(self, device: str, control: str, payload: str) -> bool:
+        """Names of the readable channels of a device: a device is silent when all of them have a read error."""
+        names = self._controls.get(device, set())
+        try:
+            meta = json.loads(payload) if payload else None
+        except ValueError:
+            meta = None
+        readable = isinstance(meta, dict) and meta.get("type") != "pushbutton"
+        if readable and (control in names or len(names) < MAX_CONTROLS_PER_DEVICE):
+            before = len(names)
+            names.add(control)
+            self._controls[device] = names
+            return len(names) != before
+        if control in names:
+            names.discard(control)
+            if not names:
+                self._controls.pop(device, None)
+            return True
+        return False
+
     def settled(self) -> bool:
         """Something has come and then nothing for QUIET_S: the retained dump is over."""
         with self._lock:
@@ -243,6 +271,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
                 config_text=config_text,
                 cache=dict(self._cache),
                 errors={k: dict(v) for k, v in self._errors.items()},
+                controls={k: set(v) for k, v in self._controls.items()},
                 seen=set(self._seen),
                 zigbee_devices=self._zb_devices,
                 zigbee_available=dict(self._zb_avail),

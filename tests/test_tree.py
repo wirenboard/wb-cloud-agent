@@ -677,3 +677,72 @@ def test_health_does_not_flap_on_a_bucket_edge():
     # a real move leaves the bucket
     assert tree.health_from_topics({**base, "board_temp": "43.6"}, edge)["temp_c"] == 45
     assert tree.health_from_topics({**base, "board_temp": "36.0"}, edge)["temp_c"] == 35
+
+
+# --- Q6h: "does not answer" / "works with errors" / bus warning ---
+RS1 = ("wb-mr6c_21", "wb-msw-v3_22", "acme_99")
+
+
+def ctl_err(did, name, letters):
+    return {"/devices/%s/controls/%s/meta/error" % (did, name): letters}
+
+
+def three_controls(did="wb-mr6c_21"):
+    return {did: {"K1", "K2", "K3"}}
+
+
+def test_all_channels_read_error_is_not_answering():
+    errs = {
+        "wb-mr6c_21": {
+            **ctl_err("wb-mr6c_21", "K1", "r"),
+            **ctl_err("wb-mr6c_21", "K2", "r"),
+            **ctl_err("wb-mr6c_21", "K3", "r"),
+        }
+    }
+    n = make(errors=errs, controls=three_controls())
+    assert n["dev:wb-mr6c_21"]["status"] == "error" and n["dev:wb-mr6c_21"]["props"]["err"] == "r"
+
+
+def test_some_channels_read_error_is_with_errors():
+    errs = {"wb-mr6c_21": ctl_err("wb-mr6c_21", "K1", "r")}
+    n = make(errors=errs, controls=three_controls())
+    assert n["dev:wb-mr6c_21"]["status"] == "partial" and n["dev:wb-mr6c_21"]["props"]["err"] == "r"
+    assert n["port:ttyRS485-1"]["status"] == "partial"
+
+
+def test_write_error_is_with_errors_even_without_read_error():
+    n = make(errors={"wb-mr6c_21": ctl_err("wb-mr6c_21", "K1", "w")}, controls=three_controls())
+    assert n["dev:wb-mr6c_21"]["status"] == "partial" and n["dev:wb-mr6c_21"]["props"]["err"] == "w"
+
+
+def test_poll_period_is_a_bus_warning_not_a_device_error():
+    errs = {d: ctl_err(d, "K1", "p") for d in ("wb-mr6c_21", "wb-msw-v3_22")}
+    n = make(errors=errs, controls=three_controls())
+    assert n["dev:wb-mr6c_21"]["status"] == "ok" and "err" not in n["dev:wb-mr6c_21"]["props"]
+    assert n["port:ttyRS485-1"]["props"]["late"] == 2
+    assert n["port:ttyRS485-1"]["status"] == "ok" and n["ctl"]["status"] in ("ok", "partial", "unknown")
+    assert "late" not in n["port:ttyRS485-2"]["props"]
+
+
+def test_unknown_channels_with_read_error_do_not_look_alive():
+    n = make(
+        errors={"wb-mr6c_21": ctl_err("wb-mr6c_21", "K1", "r")}
+    )  # no channel list: no successful read is known
+    assert n["dev:wb-mr6c_21"]["status"] == "error"
+
+
+def test_disabled_device_with_errors_stays_idle():
+    n = make(errors={"wb-mdm3_5": {"t": "r"}})
+    assert n["dev:wb-mdm3_5"]["status"] == "idle"
+
+
+def test_mixed_r_and_w_on_other_channels_is_not_answering_when_all_r():
+    errs = {
+        "wb-mr6c_21": {
+            **ctl_err("wb-mr6c_21", "K1", "rw"),
+            **ctl_err("wb-mr6c_21", "K2", "r"),
+            **ctl_err("wb-mr6c_21", "K3", "r"),
+        }
+    }
+    n = make(errors=errs, controls=three_controls())
+    assert n["dev:wb-mr6c_21"]["status"] == "error" and n["dev:wb-mr6c_21"]["props"]["err"] == "rw"

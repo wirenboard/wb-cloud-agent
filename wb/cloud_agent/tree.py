@@ -42,6 +42,9 @@ class Context:
     errors: Dict[str, Dict[str, str]] = field(
         default_factory=dict
     )  # device_id -> {topic: payload} of meta/error
+    controls: Dict[str, Set[str]] = field(
+        default_factory=dict
+    )  # device_id -> names of its readable channels (no push buttons); empty = not known
     seen: Set[str] = field(default_factory=set)  # device ids present in MQTT (/devices/<id>/meta)
     zigbee_devices: Optional[list] = None  # parsed zigbee2mqtt/bridge/devices, None = no zigbee
     zigbee_available: Dict[str, bool] = field(default_factory=dict)  # friendly_name -> availability
@@ -167,6 +170,39 @@ def merge_errors(payloads) -> str:
     return "".join(ch for ch in ERR_LETTERS if ch in seen)
 
 
+CONTROL_ERROR_RE = re.compile(r"/controls/([^/]+)/meta/error$")
+
+
+def device_health(ctx: Context, did: str) -> Tuple[str, str, bool]:
+    """(letters r/w, health, poll_late) of a device from its meta/error topics.
+
+    health: ``error`` - the device does not answer (``r`` on the device or on all its readable channels, or on
+    some channels when we do not know them all); ``partial`` - it answers, but some channels have ``r`` or
+    there is a ``w``; ``ok`` otherwise. ``p`` (the poll period is missed) is a problem of the bus, not of the
+    device: it is only reported as ``poll_late``.
+    """
+    wide, r_ctrls, w_ctrls, p_any = set(), set(), set(), False  # p_any: a "p" anywhere
+    for topic, payload in ctx.errors.get(did, {}).items():
+        letters = {ch for ch in str(payload) if ch in ERR_LETTERS}
+        p_any = p_any or "p" in letters
+        match = CONTROL_ERROR_RE.search(topic)
+        if match is None:
+            wide |= letters
+            continue
+        if "r" in letters:
+            r_ctrls.add(match.group(1))
+        if "w" in letters:
+            w_ctrls.add(match.group(1))
+    names = ctx.controls.get(did) or set()
+    all_r = "r" in wide or (bool(r_ctrls) and (not names or names <= r_ctrls))
+    err = "".join(ch for ch in "rw" if (ch in wide) or (ch == "r" and r_ctrls) or (ch == "w" and w_ctrls))
+    if all_r:
+        return err, "error", p_any
+    if err:
+        return err, "partial", p_any
+    return err, "ok", p_any
+
+
 def _config_devices(text: str) -> List[dict]:
     """Devices of the config text; raises ValueError for non-JSON content."""
     try:
@@ -215,8 +251,8 @@ class _Ids:
 def _device_status(dev: dict, ctx: Context) -> str:
     if not dev["enabled"]:
         return "idle"
-    if dev.get("err"):
-        return "error"
+    if dev.get("health") in ("error", "partial"):
+        return dev["health"]
     if dev.get("serial") or dev.get("fw") or dev["device_id"] in ctx.seen:
         return "ok"
     return "unknown"
@@ -297,18 +333,23 @@ def _modbus_collector(ctx: Context) -> List[dict]:
                 )
             )
         devices = port.get("devices")
+        port_node = gateway if gateway is not None else out[-1]
+        poll_late = 0
         for raw in devices if isinstance(devices, list) else []:
             if not isinstance(raw, dict):
                 continue
             dtype = _s(raw.get("device_type") or raw.get("template") or "")
             sid = _slave_id(raw.get("slave_id"))
             did = _s(raw.get("id")) or _template_device_id(ctx, dtype, sid)
+            err, health, late = device_health(ctx, did)
+            poll_late += 1 if late else 0
             dev = {
                 "device_id": did,
                 "enabled": enabled and raw.get("enabled", True) is not False,
                 "serial": cached_serial(ctx.cache, did),
                 "fw": _cached(ctx.cache, did, FW_CONTROL),
-                "err": merge_errors(ctx.errors.get(did, {}).values()),
+                "err": err,
+                "health": health,
             }
             known = ctx.dm_devices.get((base, sid))
             if known:
@@ -342,6 +383,8 @@ def _modbus_collector(ctx: Context) -> List[dict]:
             title = _s(raw.get("name")) or model or did
             # the address is already in props["slave_id"]: the UI adds it in the language of the page
             out.append(node(ids.get("dev:" + did), "device", pid, title, _device_status(dev, ctx), **dprops))
+        if poll_late:
+            port_node["props"]["late"] = poll_late  # devices whose poll period is missed: the bus is too slow
     return _merge_mge_hosts(out)
 
 
@@ -591,11 +634,11 @@ def _system_collector(ctx: Context) -> List[dict]:
         return []
     out = [node("grp:system", "group", ROOT_ID, "System")]
     for did in names:
-        err = merge_errors(ctx.errors.get(did, {}).values())
+        err, health, _late = device_health(ctx, did)
         props = {"device_id": did}
         if err:
             props["err"] = err
-        out.append(node("sys:" + did, "device", "grp:system", did, "error" if err else "ok", **props))
+        out.append(node("sys:" + did, "device", "grp:system", did, health, **props))
     return out
 
 
