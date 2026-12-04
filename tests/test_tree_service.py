@@ -152,18 +152,7 @@ def test_a_burst_of_changes_is_sent_once_and_not_later_than_the_limit(collector,
     assert send.call_count == 2  # sent at the limit, not after the burst
 
 
-def test_new_broker_session_sends_the_snapshot_again(collector, clock):
-    ready(collector, clock)
-    sender, send = make_sender(collector, clock, [({}, 200)] * 3)
-    sender.step()
-    clock.now += 60
-    collector.reset()
-    feed(collector, clock, ("/devices/wb-mr6c_21/meta", "{}"), ("/devices/wb-mr6c_21/controls/Serial", "123"))
-    sender.step()
-    assert send.call_count == 2
-
-
-def test_new_broker_session_sends_the_fresh_tree_not_the_old_one(collector, clock):
+def test_new_broker_session_sends_the_fresh_tree_again(collector, clock):
     ready(collector, clock)
     sender, send = make_sender(collector, clock, [({}, 200)] * 3)
     sender.step()
@@ -224,15 +213,11 @@ def test_broken_tree_does_not_kill_the_sender(collector, clock, monkeypatch):
     send.assert_not_called()
 
 
-def test_settled_stays_true_while_live_values_keep_coming(collector, clock):
+def test_new_broker_session_forgets_what_was_removed(collector, clock):
     ready(collector, clock)
     assert collector.settled()
     collector.note("/devices/metrics/controls/ram_used", "100")
-    assert collector.settled()
-
-
-def test_new_broker_session_forgets_what_was_removed(collector, clock):
-    ready(collector, clock)
+    assert collector.settled()  # live values do not count as changes
     collector.reset()
     assert not collector.settled()
     collector.note("/devices/other/meta", "{}")
@@ -275,17 +260,8 @@ def test_hostile_payloads_do_not_raise(collector):
 
 
 def test_subscriptions_cover_the_collected_topics():
-    assert (
-        "/devices/+/meta" in ts.SUBSCRIPTIONS and tree_topic("/wb-device-manager/state") in ts.SUBSCRIPTIONS
-    )
-    assert (
-        "/devices/+/controls/serial" in ts.SUBSCRIPTIONS
-        and "/devices/+/controls/FW Version" in ts.SUBSCRIPTIONS
-    )
-
-
-def tree_topic(topic):
-    return topic
+    wanted = {"/devices/+/meta", "/wb-device-manager/state", "/devices/+/controls/serial"}
+    assert wanted | {"/devices/+/controls/FW Version"} <= set(ts.SUBSCRIPTIONS)
 
 
 def test_on_connect_resets_and_subscribes(collector):
@@ -299,27 +275,24 @@ def test_on_connect_resets_and_subscribes(collector):
     client.subscribe.assert_not_called()
 
 
-def _settings():
-    return MagicMock(provider_name="test", broker_url="unix:///nonexistent.sock")
-
-
-def test_start_without_broker_does_not_raise_or_start_threads(monkeypatch, tmp_path):
-    import wb_common.mqtt_client as mc  # pylint:disable=import-outside-toplevel
-
-    def broken(*_a, **_k):
-        raise OSError("no broker")
-
-    monkeypatch.setattr(mc, "MQTTClient", broken)
-    assert not ts.start_tree_service(_settings(), threading.Event(), str(tmp_path / "none.conf"))
-
-
-def test_start_does_not_block_and_stops_with_event(monkeypatch, tmp_path):
+@pytest.mark.parametrize("broker_up", [False, True])
+def test_start_never_raises_or_blocks_and_stops_with_event(monkeypatch, tmp_path, broker_up):
     import wb_common.mqtt_client as mc  # pylint:disable=import-outside-toplevel
 
     client = MagicMock()
-    monkeypatch.setattr(mc, "MQTTClient", lambda *_a, **_k: client)
+
+    def connect(*_a, **_k):
+        if not broker_up:
+            raise OSError("no broker")
+        return client
+
+    monkeypatch.setattr(mc, "MQTTClient", connect)
     stop = threading.Event()
-    threads = ts.start_tree_service(_settings(), stop, str(tmp_path / "none.conf"))
+    settings = MagicMock(provider_name="test", broker_url="unix:///nonexistent.sock")
+    threads = ts.start_tree_service(settings, stop, str(tmp_path / "none.conf"))
+    if not broker_up:
+        assert not threads
+        return
     assert len(threads) == 1 and threads[0].daemon
     stop.set()
     threads[0].join(timeout=5)

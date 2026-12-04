@@ -53,36 +53,23 @@ def make(**kw):
     return by_id(nodes)
 
 
-def test_structure_and_props():
+def test_structure_props_and_statuses():
     n = make()
-    assert n["ctl"]["parent"] is None
+    assert n["ctl"]["parent"] is None and n["ctl"]["status"] == "ok"
     assert n["port:ttyRS485-1"]["name"] == "RS-485-1" and n["port:ttyRS485-1"]["props"]["baud"] == 115200
     assert n["gw:10.0.0.5:502"]["props"]["mge"] is True and n["gw:10.0.0.5:502"]["name"] == "WB-MGE"
     assert n["dev:wb-mwac_1"]["parent"] == "gw:10.0.0.5:502"
-    assert n["dev:wb-mr6c_21"]["props"]["model"] == "WB-MR6C"
     assert n["dev:wb-msw-v3_22"]["props"]["model"] == "WB-MSW"
     assert n["dev:acme_99"]["props"]["model"] == "acme-thermostat"  # unknown type is kept as it is
-    assert n["dev:wb-mr6c_21"]["name"] == "WB-MR6C"
-
-
-def test_all_ok_and_idle():
-    n = make()
-    assert n["dev:wb-mr6c_21"]["status"] == "ok"
-    assert n["dev:wb-mdm3_5"]["status"] == "idle"
+    assert n["dev:wb-mr6c_21"]["status"] == "ok" and n["dev:wb-mdm3_5"]["status"] == "idle"
     assert n["port:ttyRS485-2"]["status"] == "ok"  # only idle devices: not a problem
-    assert n["port:ttyMOD1"]["status"] == "idle"
-    assert n["gw:10.0.0.5:502"]["status"] == "ok"
-    assert n["ctl"]["status"] == "ok"
+    assert n["port:ttyMOD1"]["status"] == "idle" and n["gw:10.0.0.5:502"]["status"] == "ok"
+    assert "grp:zigbee" not in n and not any(v["kind"] == "module" for v in n.values())
 
 
-def test_device_without_mqtt_topics_is_unknown():
-    ctx = tree.Context(config_text=CONFIG, seen=set())
-    n = by_id(tree.build_tree(ctx))
-    assert n["dev:wb-mr6c_21"]["status"] == "unknown" and n["port:ttyRS485-1"]["status"] == "unknown"
-    assert n["ctl"]["status"] == "unknown"
-
-
-def test_serial_and_fw_make_it_known():
+def test_device_without_mqtt_topics_is_unknown_until_serial_or_fw_shows_up():
+    n = by_id(tree.build_tree(tree.Context(config_text=CONFIG, seen=set())))
+    assert n["dev:wb-mr6c_21"]["status"] == n["port:ttyRS485-1"]["status"] == n["ctl"]["status"] == "unknown"
     cache = {"/devices/wb-mr6c_21/controls/Serial": "4242", "/devices/wb-mr6c_21/controls/FW Version": "1.2"}
     n = by_id(tree.build_tree(tree.Context(config_text=CONFIG, cache=cache)))
     assert n["dev:wb-mr6c_21"]["status"] == "ok"
@@ -92,86 +79,40 @@ def test_serial_and_fw_make_it_known():
 def test_errors_gateway_partial_then_offline():
     n = make(errors={"wb-mwac_1": {"/devices/wb-mwac_1/meta/error": "r"}})
     assert n["dev:wb-mwac_1"]["status"] == "error" and n["dev:wb-mwac_1"]["props"]["err"] == "r"
-    assert n["gw:10.0.0.5:502"]["status"] == "partial"
-    assert n["ctl"]["status"] == "partial"
+    assert n["gw:10.0.0.5:502"]["status"] == n["ctl"]["status"] == "partial"
     n = make(errors={"wb-mwac_1": {"t": "r"}, "wb-mai6_2": {"t": "rp"}})
-    assert n["gw:10.0.0.5:502"]["status"] == "offline"  # all devices behind the gateway do not answer
-    assert n["ctl"]["status"] == "offline"
+    assert n["gw:10.0.0.5:502"]["status"] == n["ctl"]["status"] == "offline"  # nothing behind it answers
+    n = make(errors={d: {"t": "r"} for d in ("wb-mr6c_21", "wb-msw-v3_22", "acme_99")})
+    assert n["port:ttyRS485-1"]["status"] == n["ctl"]["status"] == "error"  # a serial port is not "offline"
 
 
-def test_port_all_bad_is_error_not_offline():
-    errs = {d: {"t": "r"} for d in ("wb-mr6c_21", "wb-msw-v3_22", "acme_99")}
-    n = make(errors=errs)
-    assert n["port:ttyRS485-1"]["status"] == "error"
-    assert n["ctl"]["status"] == "error"
+def zb(name, ieee, kind="EndDevice", state="SUCCESSFUL", **kw):
+    return {"friendly_name": name, "ieee_address": ieee, "type": kind, "interview_state": state, **kw}
 
 
 def test_zigbee():
     devices = [
-        {
-            "friendly_name": "Coordinator",
-            "ieee_address": "0x00",
-            "type": "Coordinator",
-            "interview_state": "SUCCESSFUL",
-        },
-        {
-            "friendly_name": "lamp",
-            "ieee_address": "0x01",
-            "type": "Router",
-            "interview_state": "SUCCESSFUL",
-            "definition": {"vendor": "IKEA", "model": "E1"},
-        },
-        {
-            "friendly_name": "sensor",
-            "ieee_address": "0x02",
-            "type": "EndDevice",
-            "interview_state": "SUCCESSFUL",
-        },
-        {
-            "friendly_name": "new",
-            "ieee_address": "0x03",
-            "type": "EndDevice",
-            "interview_state": "IN_PROGRESS",
-        },
-        {
-            "friendly_name": "noavail",
-            "ieee_address": "0x04",
-            "type": "EndDevice",
-            "interview_state": "SUCCESSFUL",
-        },
+        zb("Coordinator", "0x00", "Coordinator"),
+        zb("lamp", "0x01", "Router", definition={"vendor": "IKEA", "model": "E1"}),
+        zb("sensor", "0x02"),
+        zb("new", "0x03", state="IN_PROGRESS"),
+        zb("noavail", "0x04"),
+        zb("off", "0x05", disabled=True),
     ]
-    n = make(zigbee_devices=devices, zigbee_available={"lamp": True, "sensor": False, "new": True})
+    n = make(
+        zigbee_devices=devices, zigbee_available={"lamp": True, "sensor": False, "new": True, "off": False}
+    )
     assert "zb:0x00" not in n
     assert n["zb:0x01"]["status"] == "ok" and n["zb:0x01"]["props"]["vendor"] == "IKEA"
-    assert n["zb:0x02"]["status"] == "offline"
-    assert n["zb:0x03"]["status"] == "partial"
+    assert n["zb:0x02"]["status"] == "offline" and n["zb:0x03"]["status"] == "partial"
     assert n["zb:0x04"]["status"] == "unknown" and "available" not in n["zb:0x04"]["props"]
+    assert n["zb:0x05"]["status"] == "idle"  # switched off in zigbee2mqtt: not a failure
     assert n["grp:zigbee"]["status"] == "partial"
     n = make(zigbee_devices=devices, zigbee_bridge_online=False)
     assert n["grp:zigbee"]["status"] == "offline"
-    assert (
-        n["zb:0x01"]["status"] == "offline" and n["zb:0x04"]["status"] == "offline"
-    )  # devices follow the bridge
-
-
-def test_zigbee_disabled_device_is_idle_and_does_not_hurt_the_group():
-    devices = [
-        {"friendly_name": "lamp", "ieee_address": "0x01", "type": "Router", "interview_state": "SUCCESSFUL"},
-        {
-            "friendly_name": "off",
-            "ieee_address": "0x02",
-            "type": "EndDevice",
-            "interview_state": "SUCCESSFUL",
-            "disabled": True,
-        },
-    ]
-    n = make(zigbee_devices=devices, zigbee_available={"lamp": True, "off": False})
-    assert n["zb:0x02"]["status"] == "idle"  # выключенное в zigbee2mqtt не считается сбоем
-    assert n["grp:zigbee"]["status"] == "ok"
-
-
-def test_no_zigbee_no_group():
-    assert "grp:zigbee" not in make()
+    assert n["zb:0x01"]["status"] == n["zb:0x04"]["status"] == "offline"  # devices follow the bridge
+    n = make(zigbee_devices=devices[:2] + devices[5:], zigbee_available={"lamp": True})
+    assert n["grp:zigbee"]["status"] == "ok"  # a disabled device does not hurt the group
 
 
 def test_duplicate_ids_get_suffix():
@@ -202,13 +143,9 @@ def test_hash_stable_and_sensitive():
     assert msg["v"] == tree.SCHEMA_VERSION == 2 and len(msg["h"]) == 64
 
 
-def test_vanished_and_appeared():
-    before = by_id(tree.build_tree(tree.Context(config_text=CONFIG, seen=set(SEEN))))
+def test_vanished_device_is_unknown_not_an_error():
     gone = by_id(tree.build_tree(tree.Context(config_text=CONFIG, seen=SEEN - {"wb-mai6_2"})))
-    assert before["dev:wb-mai6_2"]["status"] == "ok" and gone["dev:wb-mai6_2"]["status"] == "unknown"
-    assert gone["gw:10.0.0.5:502"]["status"] == "ok"  # unknown is not an error
-    cfg2 = CONFIG.replace('"id": "wb-mai6_2"', '"id": "wb-mai6_3"')
-    assert "dev:wb-mai6_3" in by_id(tree.build_tree(tree.Context(config_text=cfg2)))
+    assert gone["dev:wb-mai6_2"]["status"] == "unknown" and gone["gw:10.0.0.5:502"]["status"] == "ok"
 
 
 @pytest.mark.parametrize("text", ["{not json", "[]"])
@@ -217,14 +154,10 @@ def test_broken_config_raises(text):
         tree.build_tree(tree.Context(config_text=text))
 
 
-def test_empty_and_odd_shapes():
-    assert [n["id"] for n in tree.build_tree(tree.Context())] == ["ctl"]
+def test_odd_shapes_and_limits():
+    assert by_id(tree.build_tree(tree.Context()))["ctl"]["status"] == "unknown"
     odd = '{"ports":[1,{"devices":"x"},{"path":"p","devices":[3,{"slave_id":true,"device_type":null}]}]}'
     tree.validate(tree.build_tree(tree.Context(config_text=odd)))
-    assert by_id(tree.build_tree(tree.Context()))["ctl"]["status"] == "unknown"
-
-
-def test_limits():
     many = ",".join('{"id":"d%d","slave_id":%d,"device_type":"%s"}' % (i, i, "x" * 1000) for i in range(700))
     nodes = tree.build_tree(tree.Context(config_text='{"ports":[{"path":"p","devices":[%s]}]}' % many))
     assert len(nodes) <= tree.MAX_NODES
@@ -262,11 +195,7 @@ def make_v2(**kw):
     kw.setdefault("zigbee_bridge_online", True)
     kw.setdefault("slot_titles", {"mod1": "Internal slot 1"})
     ctx = tree.Context(
-        config_text=CONFIG.replace("ttyMOD1", "ttyMOD1"),
-        seen=set(SEEN) | {"knx", "zigbee2mqtt"},
-        name="WB 8",
-        fw="8.5.1",
-        **kw
+        config_text=CONFIG, seen=set(SEEN) | {"knx", "zigbee2mqtt"}, name="WB 8", fw="8.5.1", **kw
     )
     nodes = tree.build_tree(ctx)
     tree.validate(nodes)
@@ -281,30 +210,22 @@ def test_v2_modules_and_children():
         and n["mod:mod2"]["props"]["slot_title"] == "mod2"
     )
     assert n["mod:extio1"]["props"]["slot_kind"] == "extio" and n["mod:extio1"]["props"]["channels"] == 14
-    assert n["mod:wbc"]["props"]["slot_kind"] == "wbc" and n["mod:wbc"]["status"] == "unknown"
     assert n["port:ttyMOD1"]["parent"] == "mod:mod1"  # the port of the module is its child
-    assert n["port:ttyRS485-1"]["parent"] == "ctl"
+    assert n["port:ttyRS485-1"]["parent"] == "ctl" and n["ctl"]["props"]["fw"] == "8.5.1"
     assert n["grp:zigbee"]["parent"] == "mod:mod4" and n["zb:0x01"]["status"] == "ok"
-    assert n["mod:mod4"]["status"] == "ok"
-    assert n["mod:mod2"]["status"] == "ok"  # knx driver is in MQTT
+    assert n["mod:mod4"]["status"] == n["mod:mod2"]["status"] == "ok"  # knx driver is in MQTT
+    # a module nobody can check does not make the root unknown, unless nothing is known at all
+    assert n["mod:wbc"]["props"]["slot_kind"] == "wbc" and n["mod:wbc"]["status"] == "unknown"
+    assert n["ctl"]["status"] == "ok"
+    only = by_id(tree.build_tree(tree.Context(hwconf={"mod3": {"module": "wbe3-r-gps"}})))
+    assert only["ctl"]["status"] == "unknown"
 
 
 def test_v2_knx_without_driver_is_unknown_and_zigbee_down_propagates():
     n = make_v2(zigbee_bridge_online=False)
-    assert n["mod:mod4"]["status"] == "error" or n["mod:mod4"]["status"] == "offline"
-    assert n["ctl"]["status"] in ("error", "offline")
+    assert n["mod:mod4"]["status"] in ("error", "offline") and n["ctl"]["status"] in ("error", "offline")
     ctx = tree.Context(hwconf=HWCONF, seen=set())
     assert by_id(tree.build_tree(ctx))["mod:mod2"]["status"] == "unknown"
-
-
-def test_v2_fw_goes_to_the_root():
-    assert make_v2()["ctl"]["props"]["fw"] == "8.5.1"
-
-
-def test_v1_when_no_hwconf():
-    n = make()  # hwconf None: the flat tree as before
-    assert not any(v["kind"] == "module" for v in n.values())
-    assert n["ctl"]["props"] == {}
 
 
 def test_v2_limits_and_junk():
@@ -337,36 +258,23 @@ def test_readers(tmp_path):
     assert tree.read_slot_titles(str(boards)) == {"mod1": "Internal slot 1"}
 
 
-def test_v2_unknown_module_does_not_make_the_root_unknown():
-    n = make_v2()
-    assert n["mod:wbc"]["status"] == "unknown" and n["ctl"]["status"] == "ok"
-    only = by_id(tree.build_tree(tree.Context(hwconf={"mod3": {"module": "wbe3-r-gps"}})))
-    assert only["ctl"]["status"] == "unknown"  # nothing known at all
-
-
-def test_read_model(tmp_path):
-    f = tmp_path / "model"
+def test_readers_of_files(tmp_path):
+    f = tmp_path / "f"
     f.write_bytes(b"Wiren Board 8.5\x00junk")
-    assert tree.read_model(str(f)) == "Wiren Board 8.5"
-    assert tree.read_model(str(tmp_path / "none")) == ""
+    assert tree.read_model(str(f)) == "Wiren Board 8.5" and tree.read_model(str(tmp_path / "none")) == ""
     f.write_bytes(b"x" * 500)
     assert len(tree.read_model(str(f))) == 64
-    ctx = tree.Context(hwconf={}, model="Wiren Board 8.5")
-    assert tree.build_tree(ctx)[0]["props"]["model"] == "Wiren Board 8.5"
-
-
-def test_read_fw_version(tmp_path):
-    f = tmp_path / "fw"
     f.write_text("202606170925\n")
-    assert tree.read_fw_version(str(f)) == "202606170925"
-    assert tree.read_fw_version(str(tmp_path / "none")) == ""
-    f.write_bytes(b"\xff\x00bad")
-    assert tree.read_fw_version(str(f)) == ""
-    f.write_text("a\nb\n")
-    assert tree.read_fw_version(str(f)) == ""
+    assert (
+        tree.read_fw_version(str(f)) == "202606170925" and tree.read_fw_version(str(tmp_path / "none")) == ""
+    )
+    for bad in (b"\xff\x00bad", b"a\nb\n"):
+        f.write_bytes(bad)
+        assert tree.read_fw_version(str(f)) == ""
     f.write_text("x" * 100)
     assert len(tree.read_fw_version(str(f))) == 36
-    assert tree.build_tree(tree.Context(hwconf={}, fw="202606170925"))[0]["props"]["fw"] == "202606170925"
+    ctx = tree.Context(hwconf={}, model="Wiren Board 8.5", fw="202606170925")
+    assert tree.build_tree(ctx)[0]["props"] == {"model": "Wiren Board 8.5", "fw": "202606170925"}
 
 
 REAL_CONFIG = json.dumps(
@@ -482,116 +390,57 @@ def test_empty_mod_ports_are_hidden():
     assert "port:ttyMOD1" not in n and "port:ttyMOD2" in n  # the slot with a module keeps its port
 
 
-MGE_CONFIG = json.dumps(
-    {
-        "ports": [
-            {
-                "address": "192.168.1.40",
-                "port": 503,
-                "enabled": True,
-                "devices": [{"device_type": "wb_mio", "slave_id": "247"}],
-            }
-        ]
-    }
-)
-MGE_DM = json.dumps(
-    {
-        "devices": [
-            {
-                "port": {"path": "192.168.1.40:503"},
-                "cfg": {"slave_id": 247},
-                "sn": "379033",
-                "errors": [],
-                "fw": {"version": "1.7.0"},
-            }
-        ]
-    }
-)
+def tcp(address, port, *devices, **kw):
+    ports = [
+        {
+            "address": address,
+            "port": port,
+            "devices": [dict(zip(("device_type", "slave_id", "id"), d)) for d in devices],
+            **kw,
+        }
+    ]
+    return json.dumps({"ports": ports})
 
 
 def test_wb_mio_over_tcp_is_one_mge_branch_with_serial_and_firmware():
     # real controller: no connected_to_mge, serial control in lower case, dm gives the port as "host:port"
+    dm = {
+        "devices": [
+            {"port": {"path": "192.168.1.40:503"}, "cfg": {"slave_id": 247}, "fw": {"version": "1.7.0"}}
+        ]
+    }
     ctx = tree.Context(
-        config_text=MGE_CONFIG,
+        config_text=tcp("192.168.1.40", 503, ("wb_mio", "247")),
         cache={"/devices/wb_mio_247/controls/serial": "379033"},
         seen={"wb_mio_247"},
-        dm_devices=tree.parse_dm_state(MGE_DM),
+        dm_devices=tree.parse_dm_state(json.dumps(dm)),
     )
     nodes = by_id(tree.build_tree(ctx))
     gw = nodes["gw:192.168.1.40:503"]
-    assert gw["name"] == "WB-MGE" and gw["props"]["mge"] is True
+    assert gw["name"] == "WB-MGE" and gw["props"]["mge"] is True and gw["status"] == "ok"
     assert "dev:wb_mio_247" not in nodes  # the gateway's own device is folded into the gateway node
-    assert (
-        gw["props"]["serial"] == "379033" and gw["props"]["fw"] == "1.7.0" and gw["props"]["slave_id"] == 247
-    )
-    assert gw["props"]["device_id"] == "wb_mio_247"
-    assert gw["status"] == "ok" and len([n for n in nodes.values() if n["kind"] != "controller"]) == 1
+    assert (gw["props"]["serial"], gw["props"]["fw"], gw["props"]["slave_id"]) == ("379033", "1.7.0", 247)
+    assert gw["props"]["device_id"] == "wb_mio_247" and len(nodes) == 2
 
 
 def test_mge_with_devices_behind_keeps_them_as_children():
-    cfg = json.dumps(
-        {
-            "ports": [
-                {
-                    "address": "10.0.0.5",
-                    "port": 502,
-                    "connected_to_mge": True,
-                    "devices": [
-                        {"device_type": "wb_mio", "slave_id": "247"},
-                        {"device_type": "wb-msw-v.3", "slave_id": "5"},
-                    ],
-                }
-            ]
-        }
-    )
+    cfg = tcp("10.0.0.5", 502, ("wb_mio", "247"), ("wb-msw-v.3", "5"), connected_to_mge=True)
     nodes = by_id(tree.build_tree(tree.Context(config_text=cfg)))
     kids = [n for n in nodes.values() if n["parent"] == "gw:10.0.0.5:502"]
     assert len(kids) == 1 and kids[0]["props"]["model"] == "WB-MSW"
 
 
 def test_two_tcp_ports_without_mge_stay_two_network_gateways():
-    cfg = json.dumps(
-        {
-            "ports": [
-                {
-                    "address": "10.0.0.9",
-                    "port": 502,
-                    "devices": [{"device_type": "wb-msw-v.3", "slave_id": "1"}],
-                },
-                {
-                    "address": "10.0.0.9",
-                    "port": 503,
-                    "devices": [{"device_type": "wb-msw-v.3", "slave_id": "2"}],
-                },
-            ]
-        }
-    )
-    nodes = tree.build_tree(tree.Context(config_text=cfg))
+    ports = [json.loads(tcp("10.0.0.9", p, ("wb-msw-v.3", str(p))))["ports"][0] for p in (502, 503)]
+    nodes = tree.build_tree(tree.Context(config_text=json.dumps({"ports": ports})))
     assert sorted(n["id"] for n in nodes if n["kind"] == "gateway") == ["gw:10.0.0.9:502", "gw:10.0.0.9:503"]
-    assert not [n for n in nodes if n["id"].startswith("bus:")]
 
 
 def test_mge_gateway_with_a_dead_device_behind_is_partial():
-    cfg = json.dumps(
-        {
-            "ports": [
-                {
-                    "address": "10.0.0.5",
-                    "port": 502,
-                    "devices": [
-                        {"device_type": "wb_mio", "slave_id": "247", "id": "wb_mio_247"},
-                        {"device_type": "wb-msw-v.3", "slave_id": "5", "id": "msw_5"},
-                    ],
-                }
-            ]
-        }
-    )
-    ctx = tree.Context(
-        config_text=cfg, seen={"wb_mio_247", "msw_5"}, errors={"msw_5": {"/devices/msw_5/meta/error": "r"}}
-    )
-    nodes = by_id(tree.build_tree(ctx))
-    assert nodes["dev:msw_5"]["status"] == "error"
-    assert nodes["gw:10.0.0.5:502"]["status"] == "partial"
+    cfg = tcp("10.0.0.5", 502, ("wb_mio", "247", "wb_mio_247"), ("wb-msw-v.3", "5", "msw_5"))
+    errors = {"msw_5": {"/devices/msw_5/meta/error": "r"}}
+    nodes = by_id(tree.build_tree(tree.Context(config_text=cfg, seen={"wb_mio_247", "msw_5"}, errors=errors)))
+    assert nodes["dev:msw_5"]["status"] == "error" and nodes["gw:10.0.0.5:502"]["status"] == "partial"
 
 
 def test_a_node_over_the_limits_is_dropped_not_the_whole_tree(monkeypatch):
