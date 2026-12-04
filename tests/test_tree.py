@@ -436,14 +436,15 @@ def test_two_tcp_ports_without_mge_stay_two_network_gateways():
         ({"enabled": False}, "partial"),  # the gateway device is off: the dead device behind it still shows
         ({}, "partial"),  # nothing known about the gateway device (no MQTT topics): same
         ({"seen": True, "dead": True}, "error"),  # the gateway device itself does not answer
+        ({"enabled": False, "msw_unseen": True}, "unknown"),  # an off gateway does not hide an unknown device
     ],
-    ids=["disabled", "unknown", "dead"],
+    ids=["disabled", "unknown", "dead", "disabled-unknown-behind"],
 )
 def test_gateway_status_is_the_worst_of_itself_and_what_is_behind(mio, expected):
     cfg = json.loads(tcp("10.0.0.5", 502, ("wb_mio", "247", "wb_mio_247"), ("wb-msw-v.3", "5", "msw_5")))
     cfg["ports"][0]["devices"][0]["enabled"] = mio.get("enabled", True)
-    seen = {"msw_5"} | ({"wb_mio_247"} if mio.get("seen") else set())
-    errors = {"msw_5": {"/devices/msw_5/meta/error": "r"}}
+    seen = (set() if mio.get("msw_unseen") else {"msw_5"}) | ({"wb_mio_247"} if mio.get("seen") else set())
+    errors = {} if mio.get("msw_unseen") else {"msw_5": {"/devices/msw_5/meta/error": "r"}}
     if mio.get("dead"):
         errors["wb_mio_247"] = {"/devices/wb_mio_247/meta/error": "r"}
     nodes = by_id(tree.build_tree(tree.Context(config_text=json.dumps(cfg), seen=seen, errors=errors)))

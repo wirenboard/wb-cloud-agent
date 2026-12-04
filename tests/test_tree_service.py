@@ -118,6 +118,21 @@ def test_change_right_after_a_put_goes_out_within_fifteen_seconds(collector, clo
     assert run_until_sent(sender, send, clock, 2) <= ts.TICK_S
 
 
+def test_unchanged_tree_is_not_rebuilt_more_often_than_the_interval(collector, clock):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 200)] * 5)
+    sender.step()
+    clock.now += 700
+    builds = []
+    real_build = collector.build
+    collector.build = lambda: builds.append(1) or real_build()
+    for _ in range(10):  # messages that do not change the tree
+        collector.note("/devices/not-in-config/meta/error", "r" if len(builds) % 2 else "")
+        clock.now += ts.TICK_S
+        sender.step()
+    assert len(builds) <= 1 + 10 * ts.TICK_S / ts.MIN_SEND_INTERVAL_S
+
+
 def test_flapping_device_gives_at_most_one_put_per_interval(collector, clock):
     ready(collector, clock)
     sender, send = make_sender(collector, clock, [({}, 200)] * 1000)

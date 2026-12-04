@@ -89,7 +89,7 @@ def _relevant(topic: str) -> bool:
     return any(r.match(topic) for r in (META_TOPIC_RE, CONTROL_META_RE, ERROR_TOPIC_RE, ZIGBEE_AVAIL_RE))
 
 
-def _context_fields(retained: dict[str, str]) -> dict:  # pylint: disable=too-many-locals
+def _context_fields(retained: dict[str, str]) -> dict:
     """What the collectors need, parsed from the retained topics (hostile payloads are skipped)."""
     fields: dict = {"cache": {}, "errors": {}, "controls": {}, "seen": set(), "zigbee_available": {}}
     for topic, payload in retained.items():
@@ -210,7 +210,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes
             nodes = tree_mod.build_tree(ctx)
             tree_mod.validate(nodes)
         except Exception:
-            with self._lock:  # the change is not lost: it is built again after the next debounce
+            with self._lock:  # the change is not lost: it is built again after the next interval
                 self._dirty = True
             raise
         return tree_mod.tree_message(nodes)
@@ -233,6 +233,7 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
         self._message: Optional[dict] = None
         self._sent_hash: Optional[str] = None
         self._sent_at: Optional[float] = None
+        self._built_at: Optional[float] = None
         self._generation = collector.generation
         self._blocked_until = 0.0
         self._backoff = BACKOFF_START_S
@@ -254,7 +255,7 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
         if self._message is None or self._generation != self.collector.generation:
             self._build(now)  # a new broker session: the old snapshot is stale
             return
-        spaced = self._sent_at is None or now - self._sent_at >= MIN_SEND_INTERVAL_S
+        spaced = self._built_at is None or now - self._built_at >= MIN_SEND_INTERVAL_S
         if spaced and self.collector.dirty():
             self._build(now)
 
@@ -262,6 +263,7 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
         """A failed build is not a network failure: no backoff, the last good snapshot stays."""
         try:
             self._message = self.collector.build()
+            self._built_at = now
         except Exception as exc:  # pylint:disable=broad-exception-caught
             logging.warning("device tree not built: %s; retry in %d s", exc, MIN_SEND_INTERVAL_S)
             self._blocked_until = now + MIN_SEND_INTERVAL_S

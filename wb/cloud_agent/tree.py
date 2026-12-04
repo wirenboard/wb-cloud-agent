@@ -297,7 +297,7 @@ def _gateway_status(own: str, children: list[str]) -> str:
         return own if own in BAD else "partial"
     if behind in BAD or behind == "partial":
         return "partial"
-    return "ok" if behind == "ok" else own
+    return "ok" if behind == "ok" else (behind if own == "idle" else own)
 
 
 def _port_devices(
