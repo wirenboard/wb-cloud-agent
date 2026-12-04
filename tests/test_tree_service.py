@@ -1,6 +1,7 @@
 # pylint: disable=redefined-outer-name, protected-access
 import json
 import subprocess
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -232,3 +233,31 @@ def test_on_connect_resets_and_subscribes(collector):
     client.reset_mock()
     ts._make_on_connect(collector)(client, None, None, 5)
     client.subscribe.assert_not_called()
+
+
+def _settings():
+    return MagicMock(provider_name="test", broker_url="unix:///nonexistent.sock")
+
+
+def test_start_without_broker_does_not_raise_or_start_threads(monkeypatch, tmp_path):
+    import wb_common.mqtt_client as mc  # pylint:disable=import-outside-toplevel
+
+    def broken(*_a, **_k):
+        raise OSError("no broker")
+
+    monkeypatch.setattr(mc, "MQTTClient", broken)
+    assert not ts.start_tree_service(_settings(), threading.Event(), str(tmp_path / "none.conf"))
+
+
+def test_start_does_not_block_and_stops_with_event(monkeypatch, tmp_path):
+    import wb_common.mqtt_client as mc  # pylint:disable=import-outside-toplevel
+
+    client = MagicMock()
+    monkeypatch.setattr(mc, "MQTTClient", lambda *_a, **_k: client)
+    stop = threading.Event()
+    threads = ts.start_tree_service(_settings(), stop, str(tmp_path / "none.conf"))
+    assert len(threads) == 1 and threads[0].daemon
+    stop.set()
+    threads[0].join(timeout=5)
+    assert not threads[0].is_alive()
+    client.stop.assert_called_once()

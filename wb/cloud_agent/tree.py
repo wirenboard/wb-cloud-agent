@@ -1,10 +1,13 @@
-"""Device tree of the controller (Q6): ports, gateways, devices, ZigBee, system devices.
+"""Device tree of the controller: ports, gateways, devices, ZigBee, system devices.
 
 Pure functions, no MQTT or network access: the caller passes the wb-mqtt-serial config text and caches of the
 retained topics. Every source of nodes is a *collector*: ``collector(ctx) -> list of nodes`` (a node is a dict with
 ``id``, ``kind``, ``parent``, ``name``, ``props`` and optionally ``status``); a new source (DALI, ...) is one more
 function in ``COLLECTORS``. Nodes without ``status`` (ports, gateways, groups, the root) get it from their children.
-The model and the status rules are in /work/DEVICE_TREE.md ("Модель дерева").
+Statuses: ``ok``, ``partial``, ``unknown``, ``error`` (a device that does not answer), ``offline`` (a gateway or
+the controller itself that does not answer) and ``idle`` (not polled on purpose, never counted as bad). A container
+is ``unknown`` without children, ``ok`` if all children are idle, ``error`` (``offline`` for a gateway) if all active
+children are bad, ``partial`` if some are bad or partial, otherwise ``ok``; the root takes the worst child.
 """
 
 import glob
@@ -490,7 +493,7 @@ def _slot_kind(slot: str) -> str:
 
 
 def _module_collector(ctx: Context) -> List[dict]:
-    """Expansion modules chosen in /etc/wb-hardware.conf (a configuration, not a detection: see DEVICE_TREE.md)."""
+    """Expansion modules chosen in /etc/wb-hardware.conf (a configuration, not a detection)."""
     if not isinstance(ctx.hwconf, dict):
         return []
     out = []
@@ -605,7 +608,7 @@ COLLECTORS: List[Callable[[Context], List[dict]]] = [
 
 
 def _aggregate(children: List[str], kind: str) -> str:
-    """Status of a container from the statuses of its children (rules of DEVICE_TREE.md)."""
+    """Status of a container from the statuses of its children (see the module docstring)."""
     if not children:
         return "unknown"
     active = [c for c in children if c != "idle"]

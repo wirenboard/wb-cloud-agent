@@ -422,7 +422,7 @@ REAL_CONFIG = json.dumps(
 
 
 def write_templates(tmp_path):
-    # real wb-mqtt-serial templates: file names and ``device.id`` differ from ``device_type`` (fixtures of Q6c.1, shortened)
+    # real wb-mqtt-serial templates: file names and ``device.id`` differ from ``device_type`` (shortened fixtures)
     (tmp_path / "config-wb-mwac2_ver2.json").write_text(
         '{"device_type": "WB-MWAC-v2 ver2", "device": {"id": "wb-mwac-v2", "name": "x"}}'
     )
@@ -576,7 +576,7 @@ MGE_DM = json.dumps(
 
 
 def test_wb_mio_over_tcp_is_one_mge_branch_with_serial_and_firmware():
-    # real AMKFEVL4 (Q6d): no connected_to_mge, serial control in lower case, dm gives the port as "host:port"
+    # real controller: no connected_to_mge, serial control in lower case, dm gives the port as "host:port"
     ctx = tree.Context(
         config_text=MGE_CONFIG,
         cache={"/devices/wb_mio_247/controls/serial": "379033"},
@@ -616,7 +616,7 @@ def test_mge_with_devices_behind_keeps_them_as_children():
 
 
 def test_two_tcp_ports_of_one_mge_are_one_gateway_with_two_buses():
-    # real AMKFEVL4 (Q6d.7): :503 holds the MGE itself, :502 holds WB-LED 210
+    # real controller with a gateway: :503 holds the MGE itself, :502 holds WB-LED 210
     import os
 
     base = os.path.join(os.path.dirname(__file__), "..", "..", "..", "artifacts", "q6d2", "real")
