@@ -17,7 +17,7 @@ import subprocess
 import threading
 import time
 from http import HTTPStatus as status
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Optional
 
 from wb.cloud_agent import tree as tree_mod
 from wb.cloud_agent.handlers.curl import CloudNetworkError, CurlInterrupted, do_curl
@@ -80,12 +80,12 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         self.template_dirs = tree_mod.TEMPLATE_DIRS
         self._clock = clock
         self._lock = threading.Lock()
-        self._cache: Dict[str, str] = {}
-        self._errors: Dict[str, Dict[str, str]] = {}
-        self._controls: Dict[str, set] = {}  # device id -> readable channels (push buttons are not)
+        self._cache: dict[str, str] = {}
+        self._errors: dict[str, dict[str, str]] = {}
+        self._controls: dict[str, set] = {}  # device id -> readable channels (push buttons are not)
         self._seen: set = set()
         self._zb_devices: Optional[list] = None
-        self._zb_avail: Dict[str, bool] = {}
+        self._zb_avail: dict[str, bool] = {}
         self._zb_online: Optional[bool] = None
         self._dm: dict = {}
         self._dirty = True
@@ -96,7 +96,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         self.generation = 0  # grows with every new broker session
         self._last_message: Optional[float] = None
         self._settled = False  # latched: live values keep coming after the retained dump
-        self._mtime: Tuple = ()
+        self._mtime: tuple = ()
 
     def reset(self) -> None:
         """A new broker session: retained topics come again, and what was removed meanwhile must not linger."""
@@ -215,7 +215,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
                 self._settled = self._clock() - self._last_message >= QUIET_S
             return self._settled
 
-    def burst(self) -> Optional[Tuple[float, float]]:
+    def burst(self) -> Optional[tuple[float, float]]:
         """``(first, last)`` times of the changes not built yet, ``None`` when there are none."""
         mtime = self._files_mtime()
         with self._lock:
@@ -225,7 +225,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
                 return None
             return self._dirty_first, self._dirty_last
 
-    def _files_mtime(self) -> Tuple:
+    def _files_mtime(self) -> tuple:
         out = []
         for path in (self.config_path, self.hwconf_path):
             try:
@@ -359,7 +359,7 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
 
 def start_tree_service(
     settings: AppSettings, stop_requested: threading.Event, config_path: str = CONFIG_PATH
-) -> List[threading.Thread]:
+) -> list[threading.Thread]:
     """Start the MQTT collector and the sender thread; failures only log. Returns the started threads."""
     # pylint:disable=import-outside-toplevel  # not needed (and not loaded) by the provider commands
     from wb_common.mqtt_client import MQTTClient

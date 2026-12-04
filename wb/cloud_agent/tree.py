@@ -17,7 +17,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Optional
 
 SCHEMA_VERSION = (
     2  # 2: module nodes (slots), model/fw of the root; the cloud treats a missing/1 as the old flat tree
@@ -39,30 +39,30 @@ class Context:
     """What the collectors may look at."""
 
     config_text: str = ""
-    cache: Dict[str, str] = field(default_factory=dict)  # retained Serial / FW Version values
-    errors: Dict[str, Dict[str, str]] = field(
+    cache: dict[str, str] = field(default_factory=dict)  # retained Serial / FW Version values
+    errors: dict[str, dict[str, str]] = field(
         default_factory=dict
     )  # device_id -> {topic: payload} of meta/error
-    controls: Dict[str, Set[str]] = field(
+    controls: dict[str, set[str]] = field(
         default_factory=dict
     )  # device_id -> names of its readable channels (no push buttons); empty = not known
-    seen: Set[str] = field(default_factory=set)  # device ids present in MQTT (/devices/<id>/meta)
+    seen: set[str] = field(default_factory=set)  # device ids present in MQTT (/devices/<id>/meta)
     zigbee_devices: Optional[list] = None  # parsed zigbee2mqtt/bridge/devices, None = no zigbee
-    zigbee_available: Dict[str, bool] = field(default_factory=dict)  # friendly_name -> availability
+    zigbee_available: dict[str, bool] = field(default_factory=dict)  # friendly_name -> availability
     zigbee_bridge_online: Optional[bool] = None
     name: str = "Controller"
     hwconf: Optional[dict] = (
         None  # parsed /etc/wb-hardware.conf (slot -> {"module": ...}); None = no schema v2 data
     )
-    slot_titles: Dict[str, str] = field(
+    slot_titles: dict[str, str] = field(
         default_factory=dict
     )  # slot_id -> "Internal slot 1" from the board files
     fw: str = ""
     model: str = ""  # board model, e.g. "Wiren Board 8.5" (device-tree), shown on the root
-    dm_devices: Dict[Tuple[str, int], dict] = field(
+    dm_devices: dict[tuple[str, int], dict] = field(
         default_factory=dict
     )  # (port basename, slave_id) -> {"fw", "errors"} of wb-device-manager
-    template_ids: Dict[str, str] = field(
+    template_ids: dict[str, str] = field(
         default_factory=dict
     )  # device_type -> ``device.id`` of its template (MQTT id prefix)
 
@@ -72,6 +72,8 @@ BOARDS_DIR = "/usr/share/wb-hwconf-manager/boards"
 TEMPLATE_DIRS = ("/usr/share/wb-mqtt-serial/templates", "/etc/wb-mqtt-serial.conf.d/templates")
 MAX_DM_DEVICES = 500
 DM_STATE_TOPIC = "/wb-device-manager/state"
+MODEL_PATH = "/proc/device-tree/model"
+FW_VERSION_PATH = "/etc/wb-fw-version"
 
 
 def _clip(value, limit: int = MAX_STR) -> str:
@@ -102,7 +104,7 @@ ERR_LETTERS = "rwp"  # meta/error of wb-mqtt-serial: r = read, w = write, p = po
 
 def strip_comments(text: str) -> str:
     """Remove // and /* */ comments outside of string literals."""
-    out: List[str] = []
+    out: list[str] = []
     i, n = 0, len(text)
     in_str = False
     while i < n:
@@ -149,19 +151,19 @@ def default_device_id(device_type: str, slave_id: Optional[int]) -> str:
     return "%s_%s" % (device_type.lower().replace(" ", "-"), slave_id if slave_id is not None else "")
 
 
-def _cached(cache: Dict[str, str], device_id: str, control: str) -> Optional[str]:
+def _cached(cache: dict[str, str], device_id: str, control: str) -> Optional[str]:
     value = cache.get("/devices/%s/controls/%s" % (device_id, control))
     return _clip(value) if value not in (None, "") else None
 
 
-def cached_serial(cache: Dict[str, str], device_id: str) -> Optional[str]:
+def cached_serial(cache: dict[str, str], device_id: str) -> Optional[str]:
     return _cached(cache, device_id, SERIAL_CONTROL) or _cached(cache, device_id, SERIAL_CONTROL_ALT)
 
 
 CONTROL_ERROR_RE = re.compile(r"/controls/([^/]+)/meta/error$")
 
 
-def device_health(ctx: Context, did: str) -> Tuple[str, str, bool]:
+def device_health(ctx: Context, did: str) -> tuple[str, str, bool]:
     """(letters r/w, health, poll_late) of a device from its meta/error topics.
 
     health: ``error`` - the device does not answer (``r`` on the device or on all its readable channels, or on
@@ -191,7 +193,7 @@ def device_health(ctx: Context, did: str) -> Tuple[str, str, bool]:
     return err, "ok", p_any
 
 
-def _config_devices(text: str) -> List[dict]:
+def _config_devices(text: str) -> list[dict]:
     """Devices of the config text; raises ValueError for non-JSON content."""
     try:
         data = json.loads(strip_comments(text))
@@ -199,7 +201,7 @@ def _config_devices(text: str) -> List[dict]:
         raise ValueError("bad wb-mqtt-serial config: %s" % exc) from exc
     if not isinstance(data, dict):
         raise ValueError("bad wb-mqtt-serial config: not an object")
-    result: List[dict] = []
+    result: list[dict] = []
     ports = data.get("ports")
     for port in ports if isinstance(ports, list) else []:
         devices = port.get("devices") if isinstance(port, dict) else None
@@ -223,8 +225,8 @@ def model_of(device_type: str) -> str:
 class _Ids:
     """Unique ids in one snapshot: a repeated id gets ``~2``, ``~3``..."""
 
-    def __init__(self):
-        self.used: Set[str] = set()
+    def __init__(self, *reserved: str):
+        self.used: set[str] = set(reserved)
 
     def get(self, base: str) -> str:
         base = _clip(base, MAX_STR - 4)
@@ -254,7 +256,7 @@ def _template_device_id(ctx: Context, dtype: str, sid: Optional[int]) -> str:
     return default_device_id(dtype, sid)
 
 
-def _tcp_gateway(port: dict, enabled: bool, ids: _Ids) -> Tuple[dict, str]:
+def _tcp_gateway(port: dict, enabled: bool, ids: _Ids) -> tuple[dict, str]:
     """The node of a TCP gateway and the ``host:port`` that wb-device-manager calls its path."""
     addr = "%s:%s" % (_clip(port.get("address")), _clip(port.get("port")))
     raw_devs = port.get("devices") if isinstance(port.get("devices"), list) else []
@@ -272,7 +274,7 @@ def _tcp_gateway(port: dict, enabled: bool, ids: _Ids) -> Tuple[dict, str]:
     return node(ids.get("gw:" + addr), "gateway", ROOT_ID, name, None if enabled else "idle", **props), addr
 
 
-def _serial_port(port: dict, enabled: bool, ids: _Ids, ctx: Context) -> Tuple[Optional[dict], str]:
+def _serial_port(port: dict, enabled: bool, ids: _Ids, ctx: Context) -> tuple[Optional[dict], str]:
     """The node of a serial port (``None``: nothing to show) and its basename."""
     path = _clip(port.get("path"))
     base = path.rsplit("/", 1)[-1] or "port"
@@ -318,11 +320,11 @@ def _device_props(dev: dict, dtype: str, sid: Optional[int], known: Optional[dic
 
 def _port_devices(
     ctx: Context, port: dict, enabled: bool, base: str, port_node: dict, ids: _Ids
-) -> List[dict]:
+) -> list[dict]:
     """Nodes of the devices of one port; ``late`` of the port counts devices whose poll period is missed."""
     devices = port.get("devices")
     gateway = port_node if port_node["kind"] == "gateway" else None
-    out: List[dict] = []
+    out: list[dict] = []
     poll_late = 0
     for raw in devices if isinstance(devices, list) else []:
         if not isinstance(raw, dict):
@@ -366,7 +368,7 @@ def _port_devices(
     return out
 
 
-def _modbus_collector(ctx: Context) -> List[dict]:
+def _modbus_collector(ctx: Context) -> list[dict]:
     """Serial ports and TCP gateways of the wb-mqtt-serial config with their devices."""
     if not ctx.config_text:
         return []
@@ -374,8 +376,7 @@ def _modbus_collector(ctx: Context) -> List[dict]:
     data = json.loads(strip_comments(ctx.config_text))
     if not isinstance(data, dict):
         raise ValueError("bad wb-mqtt-serial config: not an object")
-    ids, out = _Ids(), []
-    ids.used.add(ROOT_ID)
+    ids, out = _Ids(ROOT_ID), []
     ports = data.get("ports")
     for port in ports if isinstance(ports, list) else []:
         if not isinstance(port, dict):
@@ -392,14 +393,14 @@ def _modbus_collector(ctx: Context) -> List[dict]:
     return out
 
 
-def parse_dm_state(payload: str) -> Dict[Tuple[str, int], dict]:
+def parse_dm_state(payload: str) -> dict[tuple[str, int], dict]:
     """/wb-device-manager/state -> {(port basename, slave_id): {"fw": "1.21.3", "errors": "text"}}; junk gives {}."""
     try:
         data = json.loads(payload)
     except ValueError:
         return {}
     devices = data.get("devices") if isinstance(data, dict) else None
-    out: Dict[Tuple[str, int], dict] = {}
+    out: dict[tuple[str, int], dict] = {}
     for item in devices[:MAX_DM_DEVICES] if isinstance(devices, list) else []:
         if (
             not isinstance(item, dict)
@@ -441,18 +442,14 @@ def _port_name(base: str) -> str:
 def _zigbee_status(dev: dict, avail: Optional[bool], bridge_online: Optional[bool] = None) -> str:
     if dev.get("disabled"):
         return "idle"
-    if (
-        bridge_online is False
-    ):  # the bridge is down: nothing behind it can be reached, whatever the retained availability says
-        return "offline"
-    if avail is False:
+    if bridge_online is False or avail is False:  # a down bridge outweighs the retained availability
         return "offline"
     if dev.get("interview_state") not in (None, "SUCCESSFUL"):
         return "partial"
     return "ok" if avail is True else "unknown"
 
 
-def _zigbee_collector(ctx: Context) -> List[dict]:
+def _zigbee_collector(ctx: Context) -> list[dict]:
     """Devices from zigbee2mqtt/bridge/devices (the coordinator itself is not a device of the network)."""
     if ctx.zigbee_devices is None:
         return []
@@ -461,8 +458,7 @@ def _zigbee_collector(ctx: Context) -> List[dict]:
             "grp:zigbee", "group", ROOT_ID, "ZigBee", "offline" if ctx.zigbee_bridge_online is False else None
         )
     ]
-    ids = _Ids()
-    ids.used.add("grp:zigbee")
+    ids = _Ids("grp:zigbee")
     for dev in ctx.zigbee_devices:
         if not isinstance(dev, dict) or dev.get("type") == "Coordinator":
             continue
@@ -497,7 +493,7 @@ def _slot_kind(slot: str) -> str:
     return "wbc" if slot.startswith("wbc") else "internal"
 
 
-def _module_collector(ctx: Context) -> List[dict]:
+def _module_collector(ctx: Context) -> list[dict]:
     """Expansion modules chosen in /etc/wb-hardware.conf (a configuration, not a detection)."""
     if not isinstance(ctx.hwconf, dict):
         return []
@@ -526,7 +522,7 @@ def _module_collector(ctx: Context) -> List[dict]:
     return out
 
 
-def _attach_to_modules(nodes: List[dict]) -> None:
+def _attach_to_modules(nodes: list[dict]) -> None:
     """Ports ttyMOD<n> go under the module of slot mod<n>; the ZigBee bridge under the zigbee module."""
     modules = {n["id"]: n for n in nodes if n["kind"] == "module"}
     if not modules:
@@ -550,14 +546,14 @@ def _controller_props(ctx: Context) -> dict:
     return props
 
 
-COLLECTORS: List[Callable[[Context], List[dict]]] = [
+COLLECTORS: list[Callable[[Context], list[dict]]] = [
     _module_collector,
     _modbus_collector,
     _zigbee_collector,
 ]
 
 
-def _aggregate(children: List[str], kind: str) -> str:
+def _aggregate(children: list[str], kind: str) -> str:
     """Status of a container from the statuses of its children (see the module docstring)."""
     if not children:
         return "unknown"
@@ -573,7 +569,7 @@ def _aggregate(children: List[str], kind: str) -> str:
     return "ok"
 
 
-def _root_status(children: List[str]) -> str:
+def _root_status(children: list[str]) -> str:
     present = [c for c in children if c != "idle"]
     for level in SEVERITY:
         if level in present:
@@ -581,9 +577,9 @@ def _root_status(children: List[str]) -> str:
     return "ok" if children else "unknown"
 
 
-def compute_statuses(nodes: List[dict]) -> None:
+def compute_statuses(nodes: list[dict]) -> None:
     """Fill ``status`` of the nodes that do not have it, bottom-up."""
-    kids: Dict[str, List[dict]] = {}
+    kids: dict[str, list[dict]] = {}
     for item in nodes:
         kids.setdefault(item["parent"], []).append(item)
 
@@ -606,7 +602,7 @@ def compute_statuses(nodes: List[dict]) -> None:
         visit(root)
 
 
-def build_tree(ctx: Context) -> List[dict]:
+def build_tree(ctx: Context) -> list[dict]:
     """The flat list of nodes (root first). A broken collector is skipped, except a broken wb-mqtt-serial config."""
     root_props = _controller_props(ctx) if ctx.hwconf is not None else {}
     nodes = [node(ROOT_ID, "controller", None, ctx.name, **root_props)]
@@ -631,7 +627,7 @@ def _within_limits(item: dict) -> bool:
     return len(item["id"]) <= MAX_STR and len(item["name"]) <= MAX_STR and len(item["props"]) <= MAX_PROPS
 
 
-def validate(nodes: List[dict]) -> None:
+def validate(nodes: list[dict]) -> None:
     """The cloud-side contract; raises ValueError."""
     if not nodes or len(nodes) > MAX_NODES:
         raise ValueError("bad number of nodes")
@@ -654,19 +650,19 @@ def validate(nodes: List[dict]) -> None:
                 raise ValueError("too deep or a cycle at %s" % item["id"])
 
 
-def tree_hash(nodes: List[dict]) -> str:
+def tree_hash(nodes: list[dict]) -> str:
     canon = json.dumps(sorted(nodes, key=lambda n: n["id"]), sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canon.encode()).hexdigest()
 
 
-def tree_message(nodes: List[dict]) -> dict:
+def tree_message(nodes: list[dict]) -> dict:
     return {"h": tree_hash(nodes), "v": SCHEMA_VERSION, "nodes": nodes}
 
 
-def read_template_ids(dtypes, dirs=TEMPLATE_DIRS) -> Dict[str, str]:
+def read_template_ids(dtypes, dirs=TEMPLATE_DIRS) -> dict[str, str]:
     """device_type -> ``device.id`` for the wanted types, from the wb-mqtt-serial templates (only files that mention a type are parsed)."""
     wanted = {t for t in dtypes if t}
-    found: Dict[str, str] = {}
+    found: dict[str, str] = {}
     for directory in dirs:
         for path in sorted(glob.glob(os.path.join(directory, "*.json"))):
             if not wanted - set(found):
@@ -686,7 +682,7 @@ def read_template_ids(dtypes, dirs=TEMPLATE_DIRS) -> Dict[str, str]:
     return found
 
 
-def config_device_types(config_text: str) -> List[str]:
+def config_device_types(config_text: str) -> list[str]:
     """device_type of every device of the wb-mqtt-serial config (empty list for a broken config)."""
     try:
         return [
@@ -706,9 +702,9 @@ def read_hwconf(path: str = HWCONF_PATH) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
-def read_slot_titles(boards_dir: str = BOARDS_DIR) -> Dict[str, str]:
+def read_slot_titles(boards_dir: str = BOARDS_DIR) -> dict[str, str]:
     """slot_id -> title from the board files; the first board that names a slot wins (titles are the same across boards)."""
-    titles: Dict[str, str] = {}
+    titles: dict[str, str] = {}
     for path in sorted(glob.glob(os.path.join(boards_dir, "*.conf"))):
         try:
             with open(path, encoding="utf-8") as fh:
@@ -719,10 +715,6 @@ def read_slot_titles(boards_dir: str = BOARDS_DIR) -> Dict[str, str]:
             if isinstance(slot, dict) and isinstance(slot.get("slot_id"), str) and slot.get("name"):
                 titles.setdefault(slot["slot_id"], _clip(slot["name"]))
     return titles
-
-
-MODEL_PATH = "/proc/device-tree/model"
-FW_VERSION_PATH = "/etc/wb-fw-version"
 
 
 def read_fw_version(path: str = FW_VERSION_PATH) -> str:
