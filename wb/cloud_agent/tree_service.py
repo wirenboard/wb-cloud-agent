@@ -29,9 +29,18 @@ DEBOUNCE_MAX_S = 5.0  # ...but not later than this after the first change of a b
 MIN_SEND_INTERVAL_S = 10.0  # whole snapshots go at most this often, however much a device flaps
 RESEND_S = 6 * 3600.0  # the unchanged tree is sent again this often
 NOT_SUPPORTED_RETRY_S = 6 * 3600.0  # the cloud answered 404: it has no such endpoint yet
-BACKOFF_START_S = 60.0
+BACKOFF_START_S = 15.0
 BACKOFF_MAX_S = 600.0
-QUIET_S = 2.0  # the retained dump is over when nothing came for this long
+QUIET_S = 2.0  # the retained dump is over when nothing came for this long...
+SETTLE_MAX_S = 10.0  # ...or this long after its first message, when errors keep coming
+CURL_OPTS = [
+    "--connect-timeout",
+    "15",
+    "--retry",
+    "2",
+    "--retry-delay",
+    "5",
+]  # do_curl's default may take 6 min
 TICK_S = 2.0
 CONFIG_PATH = "/etc/wb-mqtt-serial.conf"
 
@@ -94,6 +103,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         )
         self._dirty_last: Optional[float] = None
         self.generation = 0  # grows with every new broker session
+        self._first_message: Optional[float] = None
         self._last_message: Optional[float] = None
         self._settled = False  # latched: live values keep coming after the retained dump
         self._mtime: tuple = ()
@@ -111,7 +121,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
             self._dm = {}
             self._mark_dirty()
             self.generation += 1
-            self._last_message = None
+            self._first_message = self._last_message = None
             self._settled = False
 
     def _mark_dirty(self) -> None:
@@ -124,6 +134,8 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
     def note(self, topic: str, payload: str) -> None:
         with self._lock:
             self._last_message = self._clock()
+            if self._first_message is None:
+                self._first_message = self._last_message
             if self._note(topic, payload):
                 self._mark_dirty()
 
@@ -209,10 +221,13 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         return False
 
     def settled(self) -> bool:
-        """Something has come and then nothing for QUIET_S: the retained dump is over."""
+        """Something has come and then nothing for QUIET_S (or SETTLE_MAX_S passed): the retained dump is over."""
         with self._lock:
-            if not self._settled and self._last_message is not None:
-                self._settled = self._clock() - self._last_message >= QUIET_S
+            if not self._settled and self._first_message is not None and self._last_message is not None:
+                now = self._clock()
+                self._settled = (
+                    now - self._last_message >= QUIET_S or now - self._first_message >= SETTLE_MAX_S
+                )
             return self._settled
 
     def burst(self) -> Optional[tuple[float, float]]:
@@ -264,8 +279,13 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         ctx.template_ids = tree_mod.read_template_ids(
             tree_mod.config_device_types(config_text), self.template_dirs
         )
-        nodes = tree_mod.build_tree(ctx)
-        tree_mod.validate(nodes)
+        try:
+            nodes = tree_mod.build_tree(ctx)
+            tree_mod.validate(nodes)
+        except Exception:
+            with self._lock:  # the change is not lost: it is built again after the next debounce
+                self._mark_dirty()
+            raise
         return tree_mod.tree_message(nodes)
 
 
@@ -306,7 +326,7 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
 
     def _rebuild(self, now: float) -> None:
         if self._message is None or self._generation != self.collector.generation:
-            self._message = self.collector.build()  # a new broker session: the old snapshot is stale
+            self._build(now)  # a new broker session: the old snapshot is stale
             return
         burst = self.collector.burst()
         if burst is None:
@@ -315,7 +335,15 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
         quiet = now - last >= DEBOUNCE_S or now - first >= DEBOUNCE_MAX_S
         spaced = self._sent_at is None or now - self._sent_at >= MIN_SEND_INTERVAL_S
         if quiet and spaced:
+            self._build(now)
+
+    def _build(self, now: float) -> None:
+        """A failed build is not a network failure: no backoff, the last good snapshot stays."""
+        try:
             self._message = self.collector.build()
+        except Exception as exc:  # pylint:disable=broad-exception-caught
+            logging.warning("device tree not built: %s; retry in %d s", exc, MIN_SEND_INTERVAL_S)
+            self._blocked_until = now + MIN_SEND_INTERVAL_S
 
     def _deliver(self, now: float) -> None:
         message = self._message
@@ -329,7 +357,12 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
 
     def _put_full(self, now: float, message: dict) -> None:
         _data, code = self._send(
-            self.settings, method="put", endpoint=ENDPOINT, params=message, compress_request_body=True
+            self.settings,
+            method="put",
+            endpoint=ENDPOINT,
+            params=message,
+            compress_request_body=True,
+            retry_opts=CURL_OPTS,
         )
         if code == status.OK:
             self.sent_full += 1

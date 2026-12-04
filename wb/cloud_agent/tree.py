@@ -7,7 +7,8 @@ function in ``COLLECTORS``. Nodes without ``status`` (ports, gateways, groups, t
 Statuses: ``ok``, ``partial``, ``unknown``, ``error`` (a device that does not answer), ``offline`` (a gateway or
 the controller itself that does not answer) and ``idle`` (not polled on purpose, never counted as bad). A container
 is ``unknown`` without children, ``ok`` if all children are idle, ``error`` (``offline`` for a gateway) if all active
-children are bad, ``partial`` if some are bad or partial, otherwise ``ok``; the root takes the worst child.
+children are bad, ``partial`` if some are bad or partial, otherwise ``ok``; the root takes the worst child
+(but is ``error`` where the child is ``offline``: it answers itself).
 """
 
 import glob
@@ -315,12 +316,23 @@ def _device_props(dev: dict, dtype: str, sid: Optional[int], known: Optional[dic
     return props
 
 
+def _gateway_status(own: str, children: list[str]) -> str:
+    """The gateway answers (``own``) and may have dead devices behind it; each of the two can hide the other."""
+    behind = _aggregate(children, "gateway")
+    if own in BAD or own == "partial":
+        return own if own in BAD else "partial"
+    if behind in BAD or behind == "partial":
+        return "partial"
+    return "ok" if behind == "ok" else own
+
+
 def _port_devices(
     ctx: Context, port: dict, enabled: bool, base: str, port_node: dict, ids: _Ids
 ) -> list[dict]:
     """Nodes of the devices of one port; ``late`` of the port counts devices whose poll period is missed."""
     gateway = port_node if port_node["kind"] == "gateway" else None
     out: list[dict] = []
+    own_status = None  # the answer of the gateway itself (its wb_mio device)
     poll_late = 0
     for raw in _dicts(port.get("devices")):
         dtype = _clip(raw.get("device_type") or raw.get("template") or "")
@@ -343,8 +355,7 @@ def _port_devices(
         if gateway is not None and dtype in MGE_TYPES:
             del props["enabled"]  # the gateway has its own
             gateway["props"].update({k: v for k, v in props.items() if v is not None})
-            if enabled:
-                gateway["status"] = _device_status(dev, ctx)
+            own_status = _device_status(dev, ctx) if enabled else None
             continue
         title = _clip(raw.get("name")) or props["model"] or did
         # the address is already in props["slave_id"]: the UI adds it in the language of the page
@@ -353,12 +364,8 @@ def _port_devices(
         )
     if poll_late:
         port_node["props"]["late"] = poll_late  # the bus is too slow
-    if (
-        gateway is not None
-        and gateway.get("status") == "ok"
-        and any(n["status"] in BAD + ("partial",) for n in out)
-    ):
-        gateway["status"] = "partial"  # the gateway answers, but something behind it does not
+    if gateway is not None and own_status is not None:
+        gateway["status"] = _gateway_status(own_status, [n["status"] for n in out])
     return out
 
 
@@ -558,11 +565,10 @@ def _aggregate(children: list[str], kind: str) -> str:
 
 
 def _root_status(children: list[str]) -> str:
+    """The worst child, but the controller answers, so a dead gateway or ZigBee makes it ``error``, not ``offline``."""
     present = [c for c in children if c != "idle"]
-    for level in SEVERITY:
-        if level in present:
-            return level
-    return "ok" if children else "unknown"
+    worst = next((level for level in SEVERITY if level in present), "ok" if children else "unknown")
+    return "error" if worst == "offline" else worst
 
 
 def compute_statuses(nodes: list[dict]) -> None:
@@ -597,9 +603,10 @@ def build_tree(ctx: Context) -> list[dict]:
     for collect in COLLECTORS:
         try:
             nodes.extend(collect(ctx))
-        except Exception:  # pylint:disable=broad-exception-caught
-            if collect is _modbus_collector:
-                raise  # a broken wb-mqtt-serial config is reported, not hidden
+        except Exception as exc:  # pylint:disable=broad-exception-caught
+            if collect is _modbus_collector:  # a broken wb-mqtt-serial config is reported, not hidden
+                nodes[0]["status"] = "error"
+                nodes[0]["props"]["config_error"] = _clip(str(exc))
             logging.exception("device tree: %s failed, its nodes are skipped", collect.__name__)
     _attach_to_modules(nodes)
     nodes = [n for n in nodes[:MAX_NODES] if _within_limits(n)]  # one bad node must not drop the whole tree

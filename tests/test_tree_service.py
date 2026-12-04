@@ -213,6 +213,30 @@ def test_broken_tree_does_not_kill_the_sender(collector, clock, monkeypatch):
     send.assert_not_called()
 
 
+def test_failed_build_is_not_a_network_failure_and_keeps_the_change(collector, clock, monkeypatch):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 200)] * 3)
+    boom = MagicMock(side_effect=ValueError("bad"))
+    monkeypatch.setattr(ts.tree_mod, "validate", boom)
+    sender.step()
+    send.assert_not_called()
+    assert sender._backoff == ts.BACKOFF_START_S  # no backoff of the cloud
+    monkeypatch.setattr(ts.tree_mod, "validate", lambda _nodes: None)
+    clock.now += ts.MIN_SEND_INTERVAL_S + ts.DEBOUNCE_S
+    sender.step()
+    assert send.call_count == 1  # the change was not lost
+
+
+def test_errors_flapping_all_the_time_do_not_hold_the_tree_back(collector, clock):
+    collector.note("/devices/wb-mr6c_21/meta", "{}")
+    sender, send = make_sender(collector, clock, [({}, 200)])
+    for _ in range(int(ts.SETTLE_MAX_S / 1.0) + 2):  # a message every second: never quiet for QUIET_S
+        clock.now += 1.0
+        collector.note("/devices/wb-mr6c_21/meta/error", "r" if clock.now % 2 else "")
+        sender.step()
+    assert send.call_count == 1
+
+
 def test_new_broker_session_forgets_what_was_removed(collector, clock):
     ready(collector, clock)
     assert collector.settled()
