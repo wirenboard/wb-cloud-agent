@@ -347,8 +347,9 @@ def cloud_requests(send_stop):
         patch("wb.cloud_agent.commands.read_activation_link", return_value="http://link"),
         patch("wb.cloud_agent.commands.reconcile_metrics_script") as metrics,
         patch("wb.cloud_agent.commands.make_event_request", side_effect=lambda *_: send_stop()) as events,
+        patch("wb.cloud_agent.commands.start_tree_service") as tree,
     ):
-        yield SimpleNamespace(startup=startup, events=events, metrics=metrics)
+        yield SimpleNamespace(startup=startup, events=events, metrics=metrics, tree=tree)
 
 
 DAEMON_OPTIONS = Namespace(provider_name="test", broker=None)
@@ -363,6 +364,7 @@ def test_run_daemon_stops_on_signal_with_success(daemon_mqtt, cloud_requests):
 
     daemon_mqtt.start.assert_called_once_with(daemon=True)
     cloud_requests.events.assert_called_once()
+    cloud_requests.tree.assert_called_once()
     daemon_mqtt.remove_vdev.assert_called_once()
     daemon_mqtt.stop.assert_called_once()
     statuses = [c.args[1] for c in daemon_mqtt.publish_ctrl.call_args_list if c.args[0] == "status"]

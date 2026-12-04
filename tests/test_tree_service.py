@@ -1,0 +1,234 @@
+# pylint: disable=redefined-outer-name, protected-access
+import json
+import subprocess
+from unittest.mock import MagicMock
+
+import pytest
+
+from wb.cloud_agent import tree_service as ts
+from wb.cloud_agent.handlers.curl import CloudNetworkError
+
+CONFIG = json.dumps(
+    {
+        "ports": [
+            {
+                "path": "/dev/ttyRS485-1",
+                "enabled": True,
+                "devices": [{"slave_id": 21, "device_type": "WB-MR6C", "id": "wb-mr6c_21"}],
+            }
+        ]
+    }
+)
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def collector(tmp_path, clock):
+    conf = tmp_path / "wb-mqtt-serial.conf"
+    conf.write_text(CONFIG)
+    col = ts.TreeCollector(str(conf), clock=clock)
+    col.hwconf_path = str(tmp_path / "none-hw")
+    col.boards_dir = str(tmp_path / "none-boards")
+    col.model_path = str(tmp_path / "none-model")
+    col.fw_version_path = str(tmp_path / "none-fw")
+    col.template_dirs = (str(tmp_path / "none-tpl"),)
+    return col
+
+
+def feed(col, clock, *items):
+    for topic, payload in items:
+        col.note(topic, payload)
+    clock.now += ts.QUIET_S + 0.1  # the retained dump is over
+
+
+def ready(col, clock):
+    feed(col, clock, ("/devices/wb-mr6c_21/meta", "{}"), ("/devices/wb-mr6c_21/controls/Serial", "123"))
+
+
+def make_sender(collector, clock, replies):
+    send = MagicMock(side_effect=replies)
+    return ts.TreeSender(MagicMock(), collector, send=send, clock=clock), send
+
+
+def test_nothing_is_sent_before_the_retained_dump_is_over(collector, clock):
+    sender, send = make_sender(collector, clock, [])
+    sender.step()
+    collector.note("/devices/wb-mr6c_21/meta", "{}")
+    sender.step()
+    send.assert_not_called()
+
+
+def test_full_snapshot_is_sent_gzipped_then_only_the_hash_repeats(collector, clock):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 200), ({}, 200)])
+    sender.step()
+    _, kw = send.call_args
+    assert kw["method"] == "put" and kw["endpoint"] == "device-tree/" and kw["compress_request_body"] is True
+    body = kw["params"]
+    assert set(body) == {"h", "v", "nodes"} and any(n["id"] == "dev:wb-mr6c_21" for n in body["nodes"])
+    sender.step()  # nothing changed, not time yet
+    assert send.call_count == 1
+    clock.now += ts.REPEAT_S + 1
+    sender.step()
+    assert send.call_args.kwargs["params"] == {"h": body["h"]} and send.call_count == 2
+    assert (sender.sent_full, sender.sent_short) == (1, 1)
+
+
+def test_conflict_on_the_short_repeat_sends_the_whole_snapshot(collector, clock):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 200), ({}, 409), ({}, 200)])
+    sender.step()
+    clock.now += ts.REPEAT_S + 1
+    sender.step()
+    assert send.call_count == 3 and "nodes" in send.call_args.kwargs["params"]
+    assert sender.sent_full == 2
+
+
+def test_changed_tree_is_sent_but_not_more_often_than_the_interval(collector, clock):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 200), ({}, 200)])
+    sender.step()
+    clock.now += 5
+    collector.note("/devices/wb-mr6c_21/meta/error", "r")
+    sender.step()
+    assert send.call_count == 1  # too early
+    clock.now += ts.MIN_INTERVAL_S
+    sender.step()
+    assert send.call_count == 2 and sender.sent_full == 2
+    dev = [n for n in send.call_args.kwargs["params"]["nodes"] if n["id"] == "dev:wb-mr6c_21"][0]
+    assert dev["status"] in ("error", "partial")
+
+
+def test_old_cloud_404_is_not_an_error_and_is_retried_rarely(collector, clock, caplog):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 404), ({}, 200)])
+    sender.step()
+    clock.now += 3600
+    sender.step()
+    assert send.call_count == 1
+    assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+    clock.now += ts.NOT_SUPPORTED_RETRY_S + 1
+    sender.step()
+    assert send.call_count == 2 and sender.sent_full == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [CloudNetworkError("down"), subprocess.TimeoutExpired("curl", 1), RuntimeError("boom"), ({}, 500)],
+    ids=["network", "timeout", "exception", "http-500"],
+)
+def test_failures_back_off_and_never_raise(collector, clock, failure):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [failure, ({}, 200)])
+    sender.step()
+    assert send.call_count == 1
+    clock.now += ts.BACKOFF_START_S - 1
+    sender.step()
+    assert send.call_count == 1
+    clock.now += 2
+    sender.step()
+    assert send.call_count == 2 and sender.sent_full == 1
+
+
+def test_backoff_grows_up_to_the_limit(collector, clock):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 500)] * 10)
+    for _ in range(8):
+        sender.step()
+        clock.now += ts.BACKOFF_MAX_S + 1
+    assert sender._backoff == ts.BACKOFF_MAX_S
+
+
+def test_broken_tree_does_not_kill_the_sender(collector, clock, monkeypatch):
+    ready(collector, clock)
+    monkeypatch.setattr(ts.tree_mod, "validate", MagicMock(side_effect=ValueError("bad")))
+    sender, send = make_sender(collector, clock, [])
+    sender.step()
+    send.assert_not_called()
+
+
+def test_settled_stays_true_while_live_values_keep_coming(collector, clock):
+    ready(collector, clock)
+    assert collector.settled()
+    collector.note("/devices/metrics/controls/ram_used", "100")
+    assert collector.settled()
+
+
+def test_new_broker_session_forgets_what_was_removed(collector, clock):
+    ready(collector, clock)
+    collector.reset()
+    assert not collector.settled()
+    collector.note("/devices/other/meta", "{}")
+    clock.now += ts.QUIET_S + 0.1
+    ids = {n["id"] for n in collector.build()["nodes"]}
+    assert "dev:wb-mr6c_21" in ids  # still from the config, but seen only through MQTT
+    assert collector._seen == {"other"}
+
+
+def test_collector_notes_the_topics_of_the_tree(collector):
+    n = collector.note
+    n("/devices/d1/meta", "{}")
+    n("/devices/d1/controls/serial", "5")
+    n("/devices/d1/controls/Other", "x")  # not needed
+    n("/devices/d1/controls/x/meta/error", "r")
+    n("/wb-device-manager/state", "not json")
+    n("zigbee2mqtt/bridge/state", json.dumps({"state": "online"}))
+    n("zigbee2mqtt/lamp/availability", "offline")
+    n("zigbee2mqtt/bridge/devices", "[1, 2]")
+    assert collector._seen == {"d1"} and collector._cache == {"/devices/d1/controls/serial": "5"}
+    assert collector._errors == {"d1": {"/devices/d1/controls/x/meta/error": "r"}}
+    assert collector._zb_online is True and collector._zb_avail == {"lamp": False}
+    assert collector._zb_devices == [1, 2]
+    n("/devices/d1/meta", "")
+    n("/devices/d1/meta/error", "")
+    n("/devices/d1/controls/x/meta/error", "")
+    assert collector._seen == set() and collector._errors == {}
+
+
+def test_hostile_payloads_do_not_raise(collector):
+    for topic in (
+        "/devices/d1/meta",
+        "zigbee2mqtt/bridge/devices",
+        "/wb-device-manager/state",
+        "zigbee2mqtt/bridge/state",
+    ):
+        for payload in ("\x00\xff", "{" * 10000, "null", "[[[]]]", "9" * 5000):
+            collector.note(topic, payload)
+    collector.build()
+
+
+def test_subscriptions_cover_the_collected_topics():
+    assert (
+        "/devices/+/meta" in ts.SUBSCRIPTIONS and tree_topic("/wb-device-manager/state") in ts.SUBSCRIPTIONS
+    )
+    assert (
+        "/devices/+/controls/serial" in ts.SUBSCRIPTIONS
+        and "/devices/+/controls/FW Version" in ts.SUBSCRIPTIONS
+    )
+
+
+def tree_topic(topic):
+    return topic
+
+
+def test_on_connect_resets_and_subscribes(collector):
+    client = MagicMock()
+    collector.note("/devices/d1/meta", "{}")
+    ts._make_on_connect(collector)(client, None, None, 0)
+    assert collector._seen == set()
+    assert {c.args[0] for c in client.subscribe.call_args_list} == set(ts.SUBSCRIPTIONS)
+    client.reset_mock()
+    ts._make_on_connect(collector)(client, None, None, 5)
+    client.subscribe.assert_not_called()

@@ -31,6 +31,7 @@ from wb.cloud_agent.settings import (
     get_provider_names,
     load_providers_data,
 )
+from wb.cloud_agent.tree_service import start_tree_service
 from wb.cloud_agent.utils import (
     ConfigError,
     handle_connection_state,
@@ -177,6 +178,7 @@ def _serve_cloud(settings, mqtt: MQTTCloudAgent, stop_requested: threading.Event
     mqtt.publish_ctrl("status", "connecting")
     reconcile_metrics_script(settings)
     logging.info("Cloud Agent initialization - OK")
+    start_tree_service(settings, stop_requested)
 
     was_connected = False
     while not stop_requested.is_set():
