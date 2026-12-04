@@ -679,7 +679,7 @@ def test_health_does_not_flap_on_a_bucket_edge():
     assert tree.health_from_topics({**base, "board_temp": "36.0"}, edge)["temp_c"] == 35
 
 
-# --- Q6h: "does not answer" / "works with errors" / bus warning ---
+# --- "does not answer" / "works with errors" / bus warning ---
 RS1 = ("wb-mr6c_21", "wb-msw-v3_22", "acme_99")
 
 
