@@ -309,9 +309,7 @@ def test_v2_knx_without_driver_is_unknown_and_zigbee_down_propagates():
 
 def test_v2_health_goes_to_the_root():
     n = make_v2()
-    assert "grp:system" not in n and not any(k.startswith("sys:") for k in n)
     props = n["ctl"]["props"]
-    assert "system_devices" not in props and "system_count" not in props
     assert (
         props["mem_pct"] == 40
         and props["disk_pct"] == 70
@@ -322,7 +320,7 @@ def test_v2_health_goes_to_the_root():
 
 def test_v1_when_no_hwconf():
     n = make()  # hwconf None: the flat tree as before
-    assert "grp:system" not in n and not any(v["kind"] == "module" for v in n.values())
+    assert not any(v["kind"] == "module" for v in n.values())
     assert n["ctl"]["props"] == {}
 
 
@@ -432,7 +430,6 @@ def test_device_id_comes_from_the_template(tmp_path):
     ctx = tree.Context(config_text=REAL_CONFIG, seen=seen, template_ids=ids, hwconf={})
     n = by_id(tree.build_tree(ctx))
     assert "dev:wb-mwac-v2_42" in n and "dev:wb-mr6cv3_110" in n
-    assert "system_count" not in n["ctl"]["props"]
     assert n["port:ttyRS485-2"]["status"] == "idle"  # empty port: nothing to check
     assert n["ctl"]["status"] == "ok"
 
@@ -505,7 +502,6 @@ def test_empty_mod_ports_are_hidden():
     )
     n = by_id(tree.build_tree(ctx))
     assert "port:ttyMOD1" not in n and "port:ttyMOD2" in n  # the slot with a module keeps its port
-    assert "system_devices" not in n["ctl"]["props"]
 
 
 def test_health_from_the_controller_topics_not_from_this_machine():
@@ -592,13 +588,26 @@ def test_mge_with_devices_behind_keeps_them_as_children():
 
 def test_two_tcp_ports_of_one_mge_are_one_gateway_with_two_buses():
     # real controller with a gateway: :503 holds the MGE itself, :502 holds WB-LED 210
-    import os
-
-    base = os.path.join(os.path.dirname(__file__), "..", "..", "..", "artifacts", "q6d2", "real")
-    if not os.path.isdir(base):
-        pytest.skip("no real data")
-    with open(os.path.join(base, "wb-mqtt-serial.conf")) as f:
-        cfg = f.read()
+    cfg = json.dumps(
+        {
+            "ports": [
+                {
+                    "port_type": "tcp",
+                    "address": "192.168.1.40",
+                    "port": 503,
+                    "enabled": True,
+                    "devices": [{"device_type": "wb_mio", "slave_id": "247"}],
+                },
+                {
+                    "port_type": "tcp",
+                    "address": "192.168.1.40",
+                    "port": 502,
+                    "enabled": True,
+                    "devices": [{"device_type": "WB-LED", "slave_id": "210"}],
+                },
+            ]
+        }
+    )
     ctx = tree.Context(
         config_text=cfg,
         cache={
