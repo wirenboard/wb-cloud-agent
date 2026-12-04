@@ -74,7 +74,7 @@ MAX_DM_DEVICES = 500
 DM_STATE_TOPIC = "/wb-device-manager/state"
 
 
-def _s(value, limit: int = MAX_STR) -> str:
+def _clip(value, limit: int = MAX_STR) -> str:
     return str(value)[:limit] if value is not None else ""
 
 
@@ -82,10 +82,10 @@ def node(
     node_id: str, kind: str, parent: Optional[str], name: str, status: Optional[str] = None, **props
 ) -> dict:
     item = {
-        "id": _s(node_id),
+        "id": _clip(node_id),
         "kind": kind,
         "parent": parent,
-        "name": _s(name),
+        "name": _clip(name),
         "props": {k: v for k, v in props.items() if v is not None},
     }
     if status is not None:
@@ -145,13 +145,13 @@ def _slave_id(value) -> Optional[int]:
 
 
 def default_device_id(device_type: str, slave_id: Optional[int]) -> str:
-    """MQTT id used when the config has no ``id`` (assumption: ``<type>_<slave_id>``, see QUESTIONS 937)."""
+    """MQTT id used when the config has no ``id`` (assumption: ``<type>_<slave_id>``)."""
     return "%s_%s" % (device_type.lower().replace(" ", "-"), slave_id if slave_id is not None else "")
 
 
 def _cached(cache: Dict[str, str], device_id: str, control: str) -> Optional[str]:
     value = cache.get("/devices/%s/controls/%s" % (device_id, control))
-    return _s(value) if value not in (None, "") else None
+    return _clip(value) if value not in (None, "") else None
 
 
 def cached_serial(cache: Dict[str, str], device_id: str) -> Optional[str]:
@@ -205,7 +205,7 @@ def _config_devices(text: str) -> List[dict]:
         devices = port.get("devices") if isinstance(port, dict) else None
         for dev in devices if isinstance(devices, list) else []:
             if isinstance(dev, dict) and len(result) < MAX_NODES:
-                result.append({"device_type": _s(dev.get("device_type") or dev.get("template") or "")})
+                result.append({"device_type": _clip(dev.get("device_type") or dev.get("template") or "")})
     return result
 
 
@@ -217,7 +217,7 @@ def model_of(device_type: str) -> str:
     if device_type in MGE_TYPES:
         return "WB-MGE"
     match = MODEL_RE.match(device_type or "")
-    return match.group(1).upper() if match else _s(device_type)
+    return match.group(1).upper() if match else _clip(device_type)
 
 
 class _Ids:
@@ -227,7 +227,7 @@ class _Ids:
         self.used: Set[str] = set()
 
     def get(self, base: str) -> str:
-        base = _s(base, MAX_STR - 4)
+        base = _clip(base, MAX_STR - 4)
         candidate, n = base, 1
         while candidate in self.used:
             n += 1
@@ -256,13 +256,13 @@ def _template_device_id(ctx: Context, dtype: str, sid: Optional[int]) -> str:
 
 def _tcp_gateway(port: dict, enabled: bool, ids: _Ids) -> Tuple[dict, str]:
     """The node of a TCP gateway and the ``host:port`` that wb-device-manager calls its path."""
-    addr = "%s:%s" % (_s(port.get("address")), _s(port.get("port")))
+    addr = "%s:%s" % (_clip(port.get("address")), _clip(port.get("port")))
     raw_devs = port.get("devices") if isinstance(port.get("devices"), list) else []
     mge = port.get("connected_to_mge") is True or any(
         isinstance(d, dict) and d.get("device_type") in MGE_TYPES for d in raw_devs
     )
     props = {
-        "address": _s(port.get("address")),
+        "address": _clip(port.get("address")),
         "port": port.get("port"),
         "enabled": enabled,
         "mge": mge,
@@ -274,7 +274,7 @@ def _tcp_gateway(port: dict, enabled: bool, ids: _Ids) -> Tuple[dict, str]:
 
 def _serial_port(port: dict, enabled: bool, ids: _Ids, ctx: Context) -> Tuple[Optional[dict], str]:
     """The node of a serial port (``None``: nothing to show) and its basename."""
-    path = _s(port.get("path"))
+    path = _clip(port.get("path"))
     base = path.rsplit("/", 1)[-1] or "port"
     props = {"path": path, "enabled": enabled}
     for src, dst in (
@@ -286,13 +286,13 @@ def _serial_port(port: dict, enabled: bool, ids: _Ids, ctx: Context) -> Tuple[Op
         if src in port:
             props[dst] = port[src]
     has_devices = isinstance(port.get("devices"), list) and bool(port["devices"])
-    mod = re.match(r"^ttyMOD(\d+)$", base)
+    mod = _mod_number(base)
     if (
         mod
         and not enabled
         and not has_devices
         and isinstance(ctx.hwconf, dict)
-        and "mod" + mod.group(1) not in ctx.hwconf
+        and "mod" + mod not in ctx.hwconf
     ):
         return None, base  # a disabled empty port of a slot with no module: nothing to show
     # a port without devices has nothing to check: not "unknown"
@@ -327,9 +327,9 @@ def _port_devices(
     for raw in devices if isinstance(devices, list) else []:
         if not isinstance(raw, dict):
             continue
-        dtype = _s(raw.get("device_type") or raw.get("template") or "")
+        dtype = _clip(raw.get("device_type") or raw.get("template") or "")
         sid = _slave_id(raw.get("slave_id"))
-        did = _s(raw.get("id")) or _template_device_id(ctx, dtype, sid)
+        did = _clip(raw.get("id")) or _template_device_id(ctx, dtype, sid)
         err, health, late = device_health(ctx, did)
         poll_late += 1 if late else 0
         dev = {
@@ -350,7 +350,7 @@ def _port_devices(
             if enabled:
                 gateway["status"] = _device_status(dev, ctx)
             continue
-        title = _s(raw.get("name")) or props["model"] or did
+        title = _clip(raw.get("name")) or props["model"] or did
         # the address is already in props["slave_id"]: the UI adds it in the language of the page
         out.append(
             node(ids.get("dev:" + did), "device", port_node["id"], title, _device_status(dev, ctx), **props)
@@ -408,14 +408,14 @@ def parse_dm_state(payload: str) -> Dict[Tuple[str, int], dict]:
         ):
             continue
         sid = _slave_id(item["cfg"].get("slave_id"))
-        base = _s(item["port"].get("path")).rsplit("/", 1)[-1]
+        base = _clip(item["port"].get("path")).rsplit("/", 1)[-1]
         if sid is None or not base:
             continue
         fw = item.get("fw")
-        entry = {"fw": _s(fw.get("version")) if isinstance(fw, dict) and fw.get("version") else ""}
+        entry = {"fw": _clip(fw.get("version")) if isinstance(fw, dict) and fw.get("version") else ""}
         errors = item.get("errors")
         texts = (
-            [_s(e.get("message") or e.get("id") if isinstance(e, dict) else e, 60) for e in errors[:5]]
+            [_clip(e.get("message") or e.get("id") if isinstance(e, dict) else e, 60) for e in errors[:5]]
             if isinstance(errors, list)
             else []
         )
@@ -424,12 +424,18 @@ def parse_dm_state(payload: str) -> Dict[Tuple[str, int], dict]:
     return out
 
 
+def _mod_number(base: str) -> Optional[str]:
+    """``ttyMOD3`` -> ``"3"``."""
+    match = re.match(r"^ttyMOD(\d+)$", base)
+    return match.group(1) if match else None
+
+
 def _port_name(base: str) -> str:
     match = re.match(r"^ttyRS485-(\d+)$", base)
     if match:
         return "RS-485-%s" % match.group(1)
-    match = re.match(r"^ttyMOD(\d+)$", base)
-    return "MOD%s" % match.group(1) if match else base
+    mod = _mod_number(base)
+    return "MOD%s" % mod if mod else base
 
 
 def _zigbee_status(dev: dict, avail: Optional[bool], bridge_online: Optional[bool] = None) -> str:
@@ -460,16 +466,16 @@ def _zigbee_collector(ctx: Context) -> List[dict]:
     for dev in ctx.zigbee_devices:
         if not isinstance(dev, dict) or dev.get("type") == "Coordinator":
             continue
-        friendly = _s(dev.get("friendly_name"))
-        ieee = _s(dev.get("ieee_address")) or friendly
+        friendly = _clip(dev.get("friendly_name"))
+        ieee = _clip(dev.get("ieee_address")) or friendly
         avail = ctx.zigbee_available.get(friendly)
         definition = dev.get("definition") if isinstance(dev.get("definition"), dict) else {}
         props = {
             "ieee": ieee,
-            "zb_type": _s(dev.get("type")),
-            "vendor": _s(definition.get("vendor")),
-            "zb_model": _s(definition.get("model")),
-            "interview": _s(dev.get("interview_state")),
+            "zb_type": _clip(dev.get("type")),
+            "vendor": _clip(definition.get("vendor")),
+            "zb_model": _clip(definition.get("model")),
+            "interview": _clip(dev.get("interview_state")),
             "available": avail,
         }
         out.append(
@@ -498,15 +504,15 @@ def _module_collector(ctx: Context) -> List[dict]:
     out = []
     for slot in sorted(ctx.hwconf):
         entry = ctx.hwconf[slot]
-        module = _s(entry.get("module") if isinstance(entry, dict) else entry)
-        if not module or not isinstance(slot, str):
+        module = _clip(entry.get("module") if isinstance(entry, dict) else entry)
+        if not module:
             continue
         options = (
             entry.get("options") if isinstance(entry, dict) and isinstance(entry.get("options"), dict) else {}
         )
         props = {
-            "slot": _s(slot),
-            "slot_title": _s(ctx.slot_titles.get(slot) or slot),
+            "slot": _clip(slot),
+            "slot_title": _clip(ctx.slot_titles.get(slot) or slot),
             "module": module,
             "slot_kind": _slot_kind(slot),
         }
@@ -516,7 +522,7 @@ def _module_collector(ctx: Context) -> List[dict]:
         status = None
         if module.endswith("-knx"):  # driver wb-mqtt-knx: its /devices/knx exists -> the service works
             status = "ok" if "knx" in ctx.seen else "unknown"
-        out.append(node("mod:" + _s(slot, MAX_STR - 4), "module", ROOT_ID, module, status, **props))
+        out.append(node("mod:" + _clip(slot, MAX_STR - 4), "module", ROOT_ID, module, status, **props))
     return out
 
 
@@ -528,9 +534,9 @@ def _attach_to_modules(nodes: List[dict]) -> None:
     zigbee = next((m for m in modules.values() if "zigbee" in m["props"].get("module", "")), None)
     for item in nodes:
         if item["kind"] == "port":
-            match = re.match(r"^ttyMOD(\d+)$", _s(item["props"].get("path")).rsplit("/", 1)[-1])
-            if match and "mod:mod" + match.group(1) in modules:
-                item["parent"] = "mod:mod" + match.group(1)
+            mod = _mod_number(_clip(item["props"].get("path")).rsplit("/", 1)[-1])
+            if mod and "mod:mod" + mod in modules:
+                item["parent"] = "mod:mod" + mod
         elif item["id"] == "grp:zigbee" and zigbee is not None:
             item["parent"] = zigbee["id"]
 
@@ -538,9 +544,9 @@ def _attach_to_modules(nodes: List[dict]) -> None:
 def _controller_props(ctx: Context) -> dict:
     props = {}
     if ctx.fw:
-        props["fw"] = _s(ctx.fw)
+        props["fw"] = _clip(ctx.fw)
     if ctx.model:
-        props["model"] = _s(ctx.model, 64)
+        props["model"] = _clip(ctx.model, 64)
     return props
 
 
@@ -711,7 +717,7 @@ def read_slot_titles(boards_dir: str = BOARDS_DIR) -> Dict[str, str]:
             continue
         for slot in slots if isinstance(slots, list) else []:
             if isinstance(slot, dict) and isinstance(slot.get("slot_id"), str) and slot.get("name"):
-                titles.setdefault(slot["slot_id"], _s(slot["name"]))
+                titles.setdefault(slot["slot_id"], _clip(slot["name"]))
     return titles
 
 
