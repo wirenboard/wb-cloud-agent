@@ -193,22 +193,19 @@ def device_health(ctx: Context, did: str) -> tuple[str, str, bool]:
     return err, "ok", p_any
 
 
-def _config_devices(text: str) -> list[dict]:
-    """Devices of the config text; raises ValueError for non-JSON content."""
+def parse_config(text: str) -> dict:
+    """The wb-mqtt-serial config as a dict; raises ValueError for anything else."""
     try:
         data = json.loads(strip_comments(text))
     except json.JSONDecodeError as exc:
         raise ValueError("bad wb-mqtt-serial config: %s" % exc) from exc
     if not isinstance(data, dict):
         raise ValueError("bad wb-mqtt-serial config: not an object")
-    result: list[dict] = []
-    ports = data.get("ports")
-    for port in ports if isinstance(ports, list) else []:
-        devices = port.get("devices") if isinstance(port, dict) else None
-        for dev in devices if isinstance(devices, list) else []:
-            if isinstance(dev, dict) and len(result) < MAX_NODES:
-                result.append({"device_type": _clip(dev.get("device_type") or dev.get("template") or "")})
-    return result
+    return data
+
+
+def _dicts(items) -> list[dict]:
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
 
 MGE_TYPES = {"wb_mio"}  # template of the WB-MGE / WB-MIO gateway: the gateway itself answers on its TCP port
@@ -322,13 +319,10 @@ def _port_devices(
     ctx: Context, port: dict, enabled: bool, base: str, port_node: dict, ids: _Ids
 ) -> list[dict]:
     """Nodes of the devices of one port; ``late`` of the port counts devices whose poll period is missed."""
-    devices = port.get("devices")
     gateway = port_node if port_node["kind"] == "gateway" else None
     out: list[dict] = []
     poll_late = 0
-    for raw in devices if isinstance(devices, list) else []:
-        if not isinstance(raw, dict):
-            continue
+    for raw in _dicts(port.get("devices")):
         dtype = _clip(raw.get("device_type") or raw.get("template") or "")
         sid = _slave_id(raw.get("slave_id"))
         did = _clip(raw.get("id")) or _template_device_id(ctx, dtype, sid)
@@ -373,14 +367,8 @@ def _modbus_collector(ctx: Context) -> list[dict]:
     if not ctx.config_text:
         return []
 
-    data = json.loads(strip_comments(ctx.config_text))
-    if not isinstance(data, dict):
-        raise ValueError("bad wb-mqtt-serial config: not an object")
     ids, out = _Ids(ROOT_ID), []
-    ports = data.get("ports")
-    for port in ports if isinstance(ports, list) else []:
-        if not isinstance(port, dict):
-            continue
+    for port in _dicts(parse_config(ctx.config_text).get("ports")):
         enabled = port.get("enabled", True) is not False
         if port.get("port_type") in ("tcp", "modbus tcp") or "address" in port:
             port_node, base = _tcp_gateway(port, enabled, ids)  # dm gives a TCP gateway as path "host:port"
@@ -685,11 +673,12 @@ def read_template_ids(dtypes, dirs=TEMPLATE_DIRS) -> dict[str, str]:
 def config_device_types(config_text: str) -> list[str]:
     """device_type of every device of the wb-mqtt-serial config (empty list for a broken config)."""
     try:
-        return [
-            d["device_type"] for d in _config_devices(config_text) if isinstance(d.get("device_type"), str)
-        ]
-    except (ValueError, KeyError, TypeError, AttributeError):
+        ports = _dicts(parse_config(config_text).get("ports"))
+    except ValueError:
         return []
+    devices = [dev for port in ports for dev in _dicts(port.get("devices"))]
+    types = [dev.get("device_type") or dev.get("template") for dev in devices[:MAX_NODES]]
+    return [_clip(t) for t in types if isinstance(t, str)]
 
 
 def read_hwconf(path: str = HWCONF_PATH) -> Optional[dict]:
