@@ -3,8 +3,9 @@ Device tree of the controller: collect from the local broker and files, send to 
 
 A separate MQTT client collects the retained topics the tree needs (the main MQTT client of the agent
 unsubscribes after its first message by design). A separate thread builds the tree and sends it with
-``PUT device-tree/``: the whole snapshot when its hash changed (or the cloud asked: 409), a short
-``{"h": ...}`` repeat every ``REPEAT_S`` so that the cloud knows the snapshot is alive.
+``PUT device-tree/``: the whole snapshot, soon after a change (a short debounce, and not more often than
+``MIN_SEND_INTERVAL_S``) and once in ``RESEND_S`` or after a new broker session, so that the cloud heals itself.
+Whether the controller is alive is known to the cloud from its other requests.
 Nothing here may stop the main loop: every failure is logged and retried later.
 """
 
@@ -23,8 +24,10 @@ from wb.cloud_agent.handlers.curl import CloudNetworkError, CurlInterrupted, do_
 from wb.cloud_agent.settings import AppSettings
 
 ENDPOINT = "device-tree/"
-MIN_INTERVAL_S = 60.0  # a changed tree is built and sent at most once per this time
-REPEAT_S = 300.0  # the same tree is confirmed with a short request this often
+DEBOUNCE_S = 2.0  # a change is sent after this much silence...
+DEBOUNCE_MAX_S = 5.0  # ...but not later than this after the first change of a burst
+MIN_SEND_INTERVAL_S = 10.0  # whole snapshots go at most this often, however much a device flaps
+RESEND_S = 6 * 3600.0  # the unchanged tree is sent again this often
 NOT_SUPPORTED_RETRY_S = 6 * 3600.0  # the cloud answered 404: it has no such endpoint yet
 BACKOFF_START_S = 60.0
 BACKOFF_MAX_S = 600.0
@@ -85,6 +88,11 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         self._zb_online: Optional[bool] = None
         self._dm: dict = {}
         self._dirty = True
+        self._dirty_first: Optional[float] = (
+            None  # when the current burst of changes began, and when it last grew
+        )
+        self._dirty_last: Optional[float] = None
+        self.generation = 0  # grows with every new broker session
         self._last_message: Optional[float] = None
         self._settled = False  # latched: live values (metrics) keep coming after the retained dump
         self._mtime: Tuple = ()
@@ -101,15 +109,23 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
             self._zb_avail.clear()
             self._zb_online = None
             self._dm = {}
-            self._dirty = True
+            self._mark_dirty()
+            self.generation += 1
             self._last_message = None
             self._settled = False
+
+    def _mark_dirty(self) -> None:
+        now = self._clock()
+        self._dirty = True
+        if self._dirty_first is None:
+            self._dirty_first = now
+        self._dirty_last = now
 
     def note(self, topic: str, payload: str) -> None:
         with self._lock:
             self._last_message = self._clock()
             if self._note(topic, payload):
-                self._dirty = True
+                self._mark_dirty()
 
     def _note(
         self, topic: str, payload: str
@@ -192,6 +208,16 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         with self._lock:
             return self._dirty or mtime != self._mtime
 
+    def burst(self) -> Optional[Tuple[float, float]]:
+        """``(first, last)`` times of the changes not built yet, ``None`` when there are none."""
+        mtime = self._files_mtime()
+        with self._lock:
+            if mtime != self._mtime and not self._dirty:
+                self._mark_dirty()
+            if not self._dirty or self._dirty_first is None or self._dirty_last is None:
+                return None
+            return self._dirty_first, self._dirty_last
+
     def _files_mtime(self) -> Tuple:
         out = []
         for path in (self.config_path, self.hwconf_path):
@@ -211,6 +237,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
             config_text = ""
         with self._lock:
             self._dirty = False
+            self._dirty_first = self._dirty_last = None
             self._mtime = mtime
             ctx = tree_mod.Context(
                 config_text=config_text,
@@ -250,14 +277,13 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
         self._send = send
         self._clock = clock
         self._message: Optional[dict] = None
-        self._built_at: Optional[float] = None
         self._sent_hash: Optional[str] = None
-        self._confirmed_at: Optional[float] = None
+        self._sent_at: Optional[float] = None
+        self._generation = collector.generation
         self._blocked_until = 0.0
         self._backoff = BACKOFF_START_S
         self._logged_unsupported = False
         self.sent_full = 0  # for tests and logs
-        self.sent_short = 0
 
     def step(self) -> None:
         now = self._clock()
@@ -272,28 +298,27 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
             self._fail(now, "%s" % exc)
 
     def _rebuild(self, now: float) -> None:
-        due = self._built_at is None or now - self._built_at >= MIN_INTERVAL_S
-        if due and (self._message is None or self.collector.changed()):
+        if self._message is None:
             self._message = self.collector.build()
-            self._built_at = now
+            return
+        burst = self.collector.burst()
+        if burst is None:
+            return
+        first, last = burst
+        quiet = now - last >= DEBOUNCE_S or now - first >= DEBOUNCE_MAX_S
+        spaced = self._sent_at is None or now - self._sent_at >= MIN_SEND_INTERVAL_S
+        if quiet and spaced:
+            self._message = self.collector.build()
 
     def _deliver(self, now: float) -> None:
         message = self._message
         if message is None:
             return
-        if message["h"] != self._sent_hash:
+        if self._generation != self.collector.generation:  # a new broker session: tell the cloud again
+            self._generation = self.collector.generation
+            self._sent_hash = None
+        if message["h"] != self._sent_hash or self._sent_at is None or now - self._sent_at >= RESEND_S:
             self._put_full(now, message)
-        elif self._confirmed_at is None or now - self._confirmed_at >= REPEAT_S:
-            _data, code = self._send(
-                self.settings, method="put", endpoint=ENDPOINT, params={"h": message["h"]}
-            )
-            if code == status.OK:
-                self.sent_short += 1
-                self._ok(now)
-            elif code == status.CONFLICT:
-                self._put_full(now, message)
-            else:
-                self._rejected(now, code)
 
     def _put_full(self, now: float, message: dict) -> None:
         _data, code = self._send(
@@ -302,14 +327,11 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
         if code == status.OK:
             self.sent_full += 1
             self._sent_hash = message["h"]
-            self._ok(now)
+            self._sent_at = now
+            self._backoff = BACKOFF_START_S
+            self._logged_unsupported = False
         else:
             self._rejected(now, code)
-
-    def _ok(self, now: float) -> None:
-        self._confirmed_at = now
-        self._backoff = BACKOFF_START_S
-        self._logged_unsupported = False
 
     def _rejected(self, now: float, code: int) -> None:
         if code == status.NOT_FOUND:  # an older cloud: not an error, ask again rarely
@@ -318,6 +340,7 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
                 self._logged_unsupported = True
             self._blocked_until = now + NOT_SUPPORTED_RETRY_S
             self._sent_hash = None
+            self._sent_at = None
             return
         self._fail(now, "the cloud answered %s" % code)
 

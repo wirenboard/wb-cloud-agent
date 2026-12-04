@@ -1,5 +1,6 @@
 # pylint: disable=redefined-outer-name, protected-access
 import json
+import random
 import subprocess
 import threading
 from unittest.mock import MagicMock
@@ -71,7 +72,7 @@ def test_nothing_is_sent_before_the_retained_dump_is_over(collector, clock):
     send.assert_not_called()
 
 
-def test_full_snapshot_is_sent_gzipped_then_only_the_hash_repeats(collector, clock):
+def test_full_snapshot_is_sent_gzipped_and_a_quiet_tree_is_not_repeated(collector, clock):
     ready(collector, clock)
     sender, send = make_sender(collector, clock, [({}, 200), ({}, 200)])
     sender.step()
@@ -79,37 +80,87 @@ def test_full_snapshot_is_sent_gzipped_then_only_the_hash_repeats(collector, clo
     assert kw["method"] == "put" and kw["endpoint"] == "device-tree/" and kw["compress_request_body"] is True
     body = kw["params"]
     assert set(body) == {"h", "v", "nodes"} and any(n["id"] == "dev:wb-mr6c_21" for n in body["nodes"])
-    sender.step()  # nothing changed, not time yet
+    for _ in range(100):  # an hour of silence
+        clock.now += ts.TICK_S * 9
+        sender.step()
+        if clock.now > 1000 + 3600:
+            break
     assert send.call_count == 1
-    clock.now += ts.REPEAT_S + 1
+    clock.now += ts.RESEND_S
     sender.step()
-    assert send.call_args.kwargs["params"] == {"h": body["h"]} and send.call_count == 2
-    assert (sender.sent_full, sender.sent_short) == (1, 1)
+    assert send.call_count == 2 and "nodes" in send.call_args.kwargs["params"]
 
 
-def test_conflict_on_the_short_repeat_sends_the_whole_snapshot(collector, clock):
+def run_until_sent(sender, send, clock, before, limit=60.0):
+    """Steps with the real tick; returns seconds until the next PUT (``None`` when none within the limit)."""
+    start = clock.now
+    while clock.now - start <= limit:
+        sender.step()
+        if send.call_count > before:
+            return clock.now - start
+        clock.now += ts.TICK_S
+    return None
+
+
+def test_change_right_after_a_put_goes_out_within_fifteen_seconds(collector, clock):
     ready(collector, clock)
-    sender, send = make_sender(collector, clock, [({}, 200), ({}, 409), ({}, 200)])
+    sender, send = make_sender(collector, clock, [({}, 200)] * 5)
     sender.step()
-    clock.now += ts.REPEAT_S + 1
-    sender.step()
-    assert send.call_count == 3 and "nodes" in send.call_args.kwargs["params"]
-    assert sender.sent_full == 2
-
-
-def test_changed_tree_is_sent_but_not_more_often_than_the_interval(collector, clock):
-    ready(collector, clock)
-    sender, send = make_sender(collector, clock, [({}, 200), ({}, 200)])
-    sender.step()
-    clock.now += 5
+    clock.now += 0.5
     collector.note("/devices/wb-mr6c_21/meta/error", "r")
-    sender.step()
-    assert send.call_count == 1  # too early
-    clock.now += ts.MIN_INTERVAL_S
-    sender.step()
-    assert send.call_count == 2 and sender.sent_full == 2
+    delay = run_until_sent(sender, send, clock, 1)
+    assert delay is not None and delay <= 15
+    assert delay >= ts.MIN_SEND_INTERVAL_S - 0.5 - ts.TICK_S  # the interval is respected
     dev = [n for n in send.call_args.kwargs["params"]["nodes"] if n["id"] == "dev:wb-mr6c_21"][0]
     assert dev["status"] in ("error", "partial")
+
+
+def test_change_after_a_quiet_time_goes_out_after_the_debounce_only(collector, clock):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 200)] * 5)
+    sender.step()
+    clock.now += 600
+    collector.note("/devices/wb-mr6c_21/meta/error", "r")
+    delay = run_until_sent(sender, send, clock, 1)
+    assert delay is not None and ts.DEBOUNCE_S <= delay <= ts.DEBOUNCE_S + ts.TICK_S
+
+
+def test_flapping_device_gives_at_most_one_put_per_interval(collector, clock):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 200)] * 1000)
+    sender.step()
+    start = clock.now
+    rnd = random.Random(3)
+    for i in range(300):  # every second for five minutes the device flips
+        collector.note("/devices/wb-mr6c_21/meta/error", "r" if i % 2 else "")
+        clock.now += 1
+        if rnd.random() < 0.4:  # the tick is not in step with the flapping
+            sender.step()
+    assert send.call_count - 1 <= (clock.now - start) / ts.MIN_SEND_INTERVAL_S + 1
+    assert send.call_count > 5  # and it is still reported
+
+
+def test_a_burst_of_changes_is_sent_once_and_not_later_than_the_limit(collector, clock):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 200)] * 5)
+    sender.step()
+    clock.now += 600
+    for i in range(10):  # a change every second: the debounce never sees silence
+        collector.note("/devices/wb-mr6c_21/meta/error", "r%d" % i)
+        clock.now += 1
+        sender.step()
+    assert send.call_count == 2  # sent at the limit, not after the burst
+
+
+def test_new_broker_session_sends_the_snapshot_again(collector, clock):
+    ready(collector, clock)
+    sender, send = make_sender(collector, clock, [({}, 200)] * 3)
+    sender.step()
+    clock.now += 60
+    collector.reset()
+    feed(collector, clock, ("/devices/wb-mr6c_21/meta", "{}"), ("/devices/wb-mr6c_21/controls/Serial", "123"))
+    sender.step()
+    assert send.call_count == 2
 
 
 def test_old_cloud_404_is_not_an_error_and_is_retried_rarely(collector, clock, caplog):
