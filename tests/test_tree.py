@@ -174,14 +174,6 @@ def test_no_zigbee_no_group():
     assert "grp:zigbee" not in make()
 
 
-def test_system_devices_group():
-    n = make(errors={"wb-adc": {"t": "r"}})
-    assert n["grp:system"]["parent"] == "ctl"
-    assert set(k for k in n if k.startswith("sys:")) == {"sys:wb-gpio", "sys:wb-adc"}
-    assert n["sys:wb-adc"]["status"] == "error" and n["grp:system"]["status"] == "partial"
-    assert "sys:wb-mr6c_21" not in n
-
-
 def test_extra_collector_interface():
     def dali(ctx):
         return [tree.node("dali:gw1", "device", "port:ttyRS485-1", "DALI gw", "ok", model="WB-DALI")]
@@ -315,13 +307,11 @@ def test_v2_knx_without_driver_is_unknown_and_zigbee_down_propagates():
     assert by_id(tree.build_tree(ctx))["mod:mod2"]["status"] == "unknown"
 
 
-def test_v2_system_devices_go_to_the_root():
+def test_v2_health_goes_to_the_root():
     n = make_v2()
     assert "grp:system" not in n and not any(k.startswith("sys:") for k in n)
     props = n["ctl"]["props"]
-    assert (
-        props["system_devices"] == "wb-adc, wb-gpio" and props["system_count"] == 2
-    )  # knx and zigbee are not system
+    assert "system_devices" not in props and "system_count" not in props
     assert (
         props["mem_pct"] == 40
         and props["disk_pct"] == 70
@@ -332,9 +322,8 @@ def test_v2_system_devices_go_to_the_root():
 
 def test_v1_when_no_hwconf():
     n = make()  # hwconf None: the flat tree as before
-    assert (
-        "grp:system" in n and not any(v["kind"] == "module" for v in n.values()) and n["ctl"]["props"] == {}
-    )
+    assert "grp:system" not in n and not any(v["kind"] == "module" for v in n.values())
+    assert n["ctl"]["props"] == {}
 
 
 def test_v2_limits_and_junk():
@@ -443,9 +432,7 @@ def test_device_id_comes_from_the_template(tmp_path):
     ctx = tree.Context(config_text=REAL_CONFIG, seen=seen, template_ids=ids, hwconf={})
     n = by_id(tree.build_tree(ctx))
     assert "dev:wb-mwac-v2_42" in n and "dev:wb-mr6cv3_110" in n
-    assert (
-        n["ctl"]["props"]["system_count"] == 2
-    )  # wb-gpio and knx (no KNX module in hwconf): the configured devices are not system
+    assert "system_count" not in n["ctl"]["props"]
     assert n["port:ttyRS485-2"]["status"] == "idle"  # empty port: nothing to check
     assert n["ctl"]["status"] == "ok"
 
@@ -455,16 +442,6 @@ def test_no_template_keeps_the_guess(tmp_path):
     assert tree.config_device_types("not json") == []
     ctx = tree.Context(config_text=REAL_CONFIG)
     assert "dev:wb-mr6c-v.3_110" in by_id(tree.build_tree(ctx))
-
-
-def test_system_names_are_cut_on_a_name_boundary():
-    names = ["device-%02d" % i for i in range(30)]
-    text = tree._join_names(names)  # pylint:disable=protected-access
-    assert len(text) <= tree.MAX_SYSTEM_NAMES
-    head, tail = text.rsplit(", ... +", 1)
-    assert head.split(", ") == names[: len(head.split(", "))] and int(tail) == 30 - len(head.split(", "))
-    assert tree._join_names(["a", "b"]) == "a, b"  # pylint:disable=protected-access
-    assert tree._join_names(["x" * 300]) == "x" * tree.MAX_SYSTEM_NAMES  # pylint:disable=protected-access
 
 
 DM_STATE = json.dumps(
@@ -514,7 +491,7 @@ def test_firmware_and_errors_from_device_manager():
     )
 
 
-def test_knx_stays_system_without_a_module_and_empty_mod_ports_are_hidden():
+def test_empty_mod_ports_are_hidden():
     config = json.dumps(
         {
             "ports": [
@@ -528,9 +505,7 @@ def test_knx_stays_system_without_a_module_and_empty_mod_ports_are_hidden():
     )
     n = by_id(tree.build_tree(ctx))
     assert "port:ttyMOD1" not in n and "port:ttyMOD2" in n  # the slot with a module keeps its port
-    assert n["ctl"]["props"]["system_devices"] == "knx, wb-gpio"
-    ctx = tree.Context(seen={"knx"}, hwconf={"mod2": {"module": "wbe2-knx"}})
-    assert "system_devices" not in by_id(tree.build_tree(ctx))["ctl"]["props"]
+    assert "system_devices" not in n["ctl"]["props"]
 
 
 def test_health_from_the_controller_topics_not_from_this_machine():

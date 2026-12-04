@@ -1,4 +1,4 @@
-"""Device tree of the controller: ports, gateways, devices, ZigBee, system devices.
+"""Device tree of the controller: ports, gateways, devices, ZigBee.
 
 Pure functions, no MQTT or network access: the caller passes the wb-mqtt-serial config text and caches of the
 retained topics. Every source of nodes is a *collector*: ``collector(ctx) -> list of nodes`` (a node is a dict with
@@ -72,10 +72,8 @@ class Context:
 HWCONF_PATH = "/etc/wb-hardware.conf"
 BOARDS_DIR = "/usr/share/wb-hwconf-manager/boards"
 TEMPLATE_DIRS = ("/usr/share/wb-mqtt-serial/templates", "/etc/wb-mqtt-serial.conf.d/templates")
-MAX_SYSTEM_NAMES = 120  # chars of the root's ``system_devices`` prop
 MAX_DM_DEVICES = 500
 DM_STATE_TOPIC = "/wb-device-manager/state"
-DRIVER_DEVICES = {"knx"}  # /devices/<id> that belong to a module, not to the controller itself
 
 
 def _s(value, limit: int = MAX_STR) -> str:
@@ -580,7 +578,7 @@ def _attach_to_modules(nodes: List[dict]) -> None:
 
 
 def _controller_props(ctx: Context) -> dict:
-    """Root props of the schema v2: health numbers and the system devices (information only, not tree nodes)."""
+    """Root props of the schema v2: health numbers."""
     props = {}
     for key in ("mem_pct", "disk_pct", "temp_c", "power"):
         value = ctx.health.get(key)
@@ -590,63 +588,13 @@ def _controller_props(ctx: Context) -> dict:
         props["fw"] = _s(ctx.fw)
     if ctx.model:
         props["model"] = _s(ctx.model, 64)
-    names = _system_names(ctx)
-    if names:
-        props["system_count"] = len(names)
-        props["system_devices"] = _join_names(names)
     return props
-
-
-def _join_names(names: List[str]) -> str:
-    """Whole names only; what does not fit is counted: "a, b, ... +3"."""
-    out: List[str] = []
-    for i, name in enumerate(names):
-        rest = len(names) - i - 1
-        tail = ", ... +%d" % rest if rest else ""
-        if len(", ".join(out + [name])) + len(tail) > MAX_SYSTEM_NAMES:
-            return ", ".join(out) + ", ... +%d" % (len(names) - i) if out else name[:MAX_SYSTEM_NAMES]
-        out.append(name)
-    return ", ".join(out)
-
-
-def _system_names(ctx: Context) -> List[str]:
-    """Devices that are in MQTT but not in the serial config and not ZigBee: wb-gpio, wb-adc, ..."""
-    configured = set()
-    try:
-        for dev in _modbus_collector(ctx):
-            if dev["kind"] in ("device", "gateway") and dev["props"].get("device_id"):
-                configured.add(dev["props"]["device_id"])
-    except ValueError:
-        pass
-    names = sorted(d for d in ctx.seen if d not in configured and not d.startswith(ZIGBEE_BRIDGE_PREFIX))
-    if (
-        ctx.hwconf is not None
-    ):  # schema v2: the driver of a module that is in the config is not a system device
-        modules = " ".join(_s(e.get("module") if isinstance(e, dict) else e) for e in ctx.hwconf.values())
-        names = [d for d in names if not (d in DRIVER_DEVICES and "-" + d in modules)]
-    return names
-
-
-def _system_collector(ctx: Context) -> List[dict]:
-    """Schema 1 only: the "System" group. In schema 2 the system devices are information of the root (props)."""
-    names = _system_names(ctx)
-    if not names or ctx.hwconf is not None:
-        return []
-    out = [node("grp:system", "group", ROOT_ID, "System")]
-    for did in names:
-        err, health, _late = device_health(ctx, did)
-        props = {"device_id": did}
-        if err:
-            props["err"] = err
-        out.append(node("sys:" + did, "device", "grp:system", did, health, **props))
-    return out
 
 
 COLLECTORS: List[Callable[[Context], List[dict]]] = [
     _module_collector,
     _modbus_collector,
     _zigbee_collector,
-    _system_collector,
 ]
 
 
