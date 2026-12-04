@@ -57,7 +57,6 @@ SUBSCRIPTIONS = (
     ZIGBEE_BRIDGE_STATE,
     tree_mod.ZIGBEE_BRIDGE_PREFIX + "/+/availability",
     tree_mod.DM_STATE_TOPIC,
-    *tree_mod.HEALTH_TOPICS,
 )
 
 
@@ -85,8 +84,6 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         self._errors: Dict[str, Dict[str, str]] = {}
         self._controls: Dict[str, set] = {}  # device id -> readable channels (push buttons are not)
         self._seen: set = set()
-        self._sys: Dict[str, str] = {}
-        self._health: Dict[str, object] = {}
         self._zb_devices: Optional[list] = None
         self._zb_avail: Dict[str, bool] = {}
         self._zb_online: Optional[bool] = None
@@ -98,7 +95,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         self._dirty_last: Optional[float] = None
         self.generation = 0  # grows with every new broker session
         self._last_message: Optional[float] = None
-        self._settled = False  # latched: live values (metrics) keep coming after the retained dump
+        self._settled = False  # latched: live values keep coming after the retained dump
         self._mtime: Tuple = ()
 
     def reset(self) -> None:
@@ -108,8 +105,6 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
             self._errors.clear()
             self._controls.clear()
             self._seen.clear()
-            self._sys.clear()
-            self._health = {}
             self._zb_devices = None
             self._zb_avail.clear()
             self._zb_online = None
@@ -156,16 +151,6 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
                 return changed
             changed = errs.get(topic) != payload
             errs[topic] = payload
-            return changed
-        health_key = tree_mod.HEALTH_TOPICS.get(topic)
-        if health_key is not None:
-            if payload == "":
-                self._sys.pop(health_key, None)
-            else:
-                self._sys[health_key] = payload
-            health = tree_mod.health_from_topics(self._sys, self._health)
-            changed = health != self._health  # rounded with hysteresis: a small drift is no change
-            self._health = health
             return changed
         if topic == tree_mod.DM_STATE_TOPIC:
             parsed_dm = tree_mod.parse_dm_state(payload) if payload else {}
@@ -230,12 +215,6 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
                 self._settled = self._clock() - self._last_message >= QUIET_S
             return self._settled
 
-    def changed(self) -> bool:
-        """True when MQTT state or the config files changed since the last ``build``."""
-        mtime = self._files_mtime()
-        with self._lock:
-            return self._dirty or mtime != self._mtime
-
     def burst(self) -> Optional[Tuple[float, float]]:
         """``(first, last)`` times of the changes not built yet, ``None`` when there are none."""
         mtime = self._files_mtime()
@@ -277,7 +256,6 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
                 zigbee_available=dict(self._zb_avail),
                 zigbee_bridge_online=self._zb_online,
                 dm_devices=dict(self._dm),
-                health={**tree_mod.read_health(), **self._health},
             )
         ctx.hwconf = tree_mod.read_hwconf(self.hwconf_path)
         ctx.slot_titles = tree_mod.read_slot_titles(self.boards_dir)

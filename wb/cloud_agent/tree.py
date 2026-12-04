@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 SCHEMA_VERSION = (
-    2  # 2: module nodes (slots), controller health; the cloud treats a missing/1 as the old flat tree
+    2  # 2: module nodes (slots), model/fw of the root; the cloud treats a missing/1 as the old flat tree
 )
 MAX_NODES = 500
 MAX_DEPTH = 6
@@ -56,9 +56,6 @@ class Context:
     slot_titles: Dict[str, str] = field(
         default_factory=dict
     )  # slot_id -> "Internal slot 1" from the board files
-    health: Dict[str, object] = field(
-        default_factory=dict
-    )  # mem_pct, disk_pct, temp_c, power (any may be missing)
     fw: str = ""
     model: str = ""  # board model, e.g. "Wiren Board 8.5" (device-tree), shown on the root
     dm_devices: Dict[Tuple[str, int], dict] = field(
@@ -158,14 +155,6 @@ def _cached(cache: Dict[str, str], device_id: str, control: str) -> Optional[str
 
 def cached_serial(cache: Dict[str, str], device_id: str) -> Optional[str]:
     return _cached(cache, device_id, SERIAL_CONTROL) or _cached(cache, device_id, SERIAL_CONTROL_ALT)
-
-
-def merge_errors(payloads) -> str:
-    """Letters r/w/p found in the given meta/error payloads, in a fixed order; anything else is dropped."""
-    seen = set()
-    for payload in payloads:
-        seen.update(ch for ch in str(payload) if ch in ERR_LETTERS)
-    return "".join(ch for ch in ERR_LETTERS if ch in seen)
 
 
 CONTROL_ERROR_RE = re.compile(r"/controls/([^/]+)/meta/error$")
@@ -383,55 +372,7 @@ def _modbus_collector(ctx: Context) -> List[dict]:
             out.append(node(ids.get("dev:" + did), "device", pid, title, _device_status(dev, ctx), **dprops))
         if poll_late:
             port_node["props"]["late"] = poll_late  # devices whose poll period is missed: the bus is too slow
-    return _merge_mge_hosts(out)
-
-
-MGE_BUS_BY_PORT = {502: 1, 503: 2}  # WB-MGE: RS-485 1 is TCP 502, RS-485 2 is TCP 503
-
-
-def _merge_mge_hosts(out: List[dict]) -> List[dict]:
-    """Several TCP ports of one host with a WB-MGE among them: one gateway ``gw:<host>`` with a bus ``bus:<host>:<port>`` per port."""
-    groups: Dict[str, List[dict]] = {}
-    for item in out:
-        if item["kind"] == "gateway" and item["props"].get("address"):
-            groups.setdefault(item["props"]["address"], []).append(item)
-    merged: Dict[str, str] = {}  # old gateway id -> bus id
-    drop: Set[str] = set()
-    buses: List[dict] = []
-    used = {n["id"] for n in out}
-    has_kids = {n["parent"] for n in out}
-    for host, gws in groups.items():
-        mge = [g for g in gws if g["props"].get("mge")]
-        head_id = _s("gw:" + host)
-        if len(gws) < 2 or not mge or (head_id in used and head_id != mge[0]["id"]):
-            continue
-        head = mge[0]
-        for g in sorted(
-            gws, key=lambda x: (not isinstance(x["props"].get("port"), int), x["props"].get("port") or 0)
-        ):
-            port = g["props"].get("port")
-            number = MGE_BUS_BY_PORT.get(port)
-            name = "WB-MGE · RS-485 %d (:%s)" % (number, port) if number else "TCP :%s" % port
-            enabled = g["props"].get("enabled", True)
-            idle = not enabled or g["id"] not in has_kids  # a bus with nothing on it has nothing to check
-            bprops = {"address": host, "port": port, "enabled": enabled, "bus": number}
-            buses.append(
-                node("bus:%s:%s" % (host, port), "port", head_id, name, "idle" if idle else None, **bprops)
-            )
-            merged[g["id"]] = buses[-1]["id"]
-            if g is not head:
-                drop.add(g["id"])
-        head["props"].pop("port", None)  # the port is a property of the bus now
-    result = []
-    for item in out:
-        if item["id"] in drop:
-            continue
-        if item["parent"] in merged:
-            item["parent"] = merged[item["parent"]]
-        if item["id"] in merged and item["kind"] == "gateway":
-            item["id"] = _s("gw:" + item["props"]["address"])
-        result.append(item)
-    return result + buses
+    return out
 
 
 def parse_dm_state(payload: str) -> Dict[Tuple[str, int], dict]:
@@ -578,12 +519,7 @@ def _attach_to_modules(nodes: List[dict]) -> None:
 
 
 def _controller_props(ctx: Context) -> dict:
-    """Root props of the schema v2: health numbers."""
     props = {}
-    for key in ("mem_pct", "disk_pct", "temp_c", "power"):
-        value = ctx.health.get(key)
-        if value is not None:
-            props[key] = value
     if ctx.fw:
         props["fw"] = _s(ctx.fw)
     if ctx.model:
@@ -647,13 +583,11 @@ def compute_statuses(nodes: List[dict]) -> None:
         visit(root)
 
 
-def build_tree(
-    ctx: Context, collectors: Optional[List[Callable[[Context], List[dict]]]] = None
-) -> List[dict]:
+def build_tree(ctx: Context) -> List[dict]:
     """The flat list of nodes (root first). A broken collector is skipped, except a broken wb-mqtt-serial config."""
     root_props = _controller_props(ctx) if ctx.hwconf is not None else {}
     nodes = [node(ROOT_ID, "controller", None, ctx.name, **root_props)]
-    for collect in COLLECTORS if collectors is None else collectors:
+    for collect in COLLECTORS:
         nodes.extend(collect(ctx))
     _attach_to_modules(nodes)
     nodes = nodes[:MAX_NODES]
@@ -778,79 +712,3 @@ def read_model(path: str = MODEL_PATH) -> str:
     except OSError:
         return ""
     return raw.split(b"\0")[0].decode("utf-8", "replace").strip()[:64]
-
-
-HEALTH_TOPICS = {
-    "/devices/metrics/controls/ram_used": "ram_used",
-    "/devices/metrics/controls/ram_total": "ram_total",
-    "/devices/metrics/controls/dev_root_used_space": "root_used",
-    "/devices/metrics/controls/dev_root_total_space": "root_total",
-    "/devices/hwmon/controls/Board Temperature": "board_temp",
-}
-
-
-HEALTH_HYSTERESIS = (
-    1.0  # units beyond the half-step before a rounded value moves; stops flapping on a bucket edge
-)
-
-
-def _bucket(raw: float, prev: Optional[object]) -> int:
-    """Round to 5, but keep the previous bucket while the raw value is within half a step + hysteresis of it."""
-    if isinstance(prev, int) and abs(raw - prev) < 2.5 + HEALTH_HYSTERESIS:
-        return prev
-    return 5 * round(raw / 5)
-
-
-def health_from_topics(values: Dict[str, str], prev: Optional[Dict[str, object]] = None) -> Dict[str, object]:
-    """Controller card numbers from the controller's own topics (wb-mqtt-metrics, hwmon); rounded to 5.
-
-    `prev` is the result of the previous call: a value close to the old bucket edge keeps the old bucket."""
-    prev = prev or {}
-
-    def num(key: str) -> Optional[float]:
-        try:
-            return float(values[key])
-        except (KeyError, ValueError, TypeError):
-            return None
-
-    health: Dict[str, object] = {}
-    used, total = num("ram_used"), num("ram_total")
-    if used is not None and total:
-        health["mem_pct"] = _bucket(100 * used / total, prev.get("mem_pct"))
-    used, total = num("root_used"), num("root_total")
-    if used is not None and total:
-        health["disk_pct"] = _bucket(100 * used / total, prev.get("disk_pct"))
-    temp = num("board_temp")
-    if temp is not None:
-        health["temp_c"] = _bucket(temp, prev.get("temp_c"))
-    return health
-
-
-def read_health(
-    root: str = "/", meminfo: str = "/proc/meminfo", thermal: str = "/sys/class/thermal/thermal_zone0/temp"
-) -> Dict[str, object]:
-    """Numbers for the controller card; every source is optional. Values are rounded so a snapshot does not change every minute."""
-    health: Dict[str, object] = {}
-    try:
-        with open(meminfo, encoding="ascii") as fh:
-            info = {
-                line.split(":")[0]: int(line.split()[1])
-                for line in fh
-                if ":" in line and len(line.split()) > 1
-            }
-        if info.get("MemTotal"):
-            health["mem_pct"] = 5 * round(100 * (1 - info["MemAvailable"] / info["MemTotal"]) / 5)
-    except (OSError, ValueError, KeyError, IndexError):
-        pass
-    try:
-        st = os.statvfs(root)
-        if st.f_blocks:
-            health["disk_pct"] = 5 * round(100 * (1 - st.f_bavail / st.f_blocks) / 5)
-    except OSError:
-        pass
-    try:
-        with open(thermal, encoding="ascii") as fh:
-            health["temp_c"] = 5 * round(int(fh.read().strip()) / 1000 / 5)
-    except (OSError, ValueError):
-        pass
-    return health

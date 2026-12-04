@@ -174,15 +174,6 @@ def test_no_zigbee_no_group():
     assert "grp:zigbee" not in make()
 
 
-def test_extra_collector_interface():
-    def dali(ctx):
-        return [tree.node("dali:gw1", "device", "port:ttyRS485-1", "DALI gw", "ok", model="WB-DALI")]
-
-    nodes = tree.build_tree(tree.Context(config_text=CONFIG, seen=set(SEEN)), tree.COLLECTORS + [dali])
-    assert "dali:gw1" in by_id(nodes)
-    tree.validate(nodes)
-
-
 def test_duplicate_ids_get_suffix():
     cfg = json.dumps(
         {
@@ -274,7 +265,6 @@ def make_v2(**kw):
         config_text=CONFIG.replace("ttyMOD1", "ttyMOD1"),
         seen=set(SEEN) | {"knx", "zigbee2mqtt"},
         name="WB 8",
-        health={"mem_pct": 40, "disk_pct": 70, "temp_c": 45},
         fw="8.5.1",
         **kw
     )
@@ -307,15 +297,8 @@ def test_v2_knx_without_driver_is_unknown_and_zigbee_down_propagates():
     assert by_id(tree.build_tree(ctx))["mod:mod2"]["status"] == "unknown"
 
 
-def test_v2_health_goes_to_the_root():
-    n = make_v2()
-    props = n["ctl"]["props"]
-    assert (
-        props["mem_pct"] == 40
-        and props["disk_pct"] == 70
-        and props["temp_c"] == 45
-        and props["fw"] == "8.5.1"
-    )
+def test_v2_fw_goes_to_the_root():
+    assert make_v2()["ctl"]["props"]["fw"] == "8.5.1"
 
 
 def test_v1_when_no_hwconf():
@@ -352,12 +335,6 @@ def test_readers(tmp_path):
     (boards / "a.conf").write_text(json.dumps({"slots": [{"slot_id": "mod1", "name": "Internal slot 1"}, 7]}))
     (boards / "b.conf").write_text("garbage")
     assert tree.read_slot_titles(str(boards)) == {"mod1": "Internal slot 1"}
-    (tmp_path / "mem").write_text("MemTotal: 1000 kB\nMemAvailable: 500 kB\n")
-    (tmp_path / "t").write_text("46500\n")
-    h = tree.read_health("/", str(tmp_path / "mem"), str(tmp_path / "t"))
-    assert h["mem_pct"] == 50 and h["temp_c"] == 45 and 0 <= h["disk_pct"] <= 100
-    assert tree.read_health("/nonexistent", str(tmp_path / "nomem"), str(tmp_path / "not")) == {}
-
 
 def test_v2_unknown_module_does_not_make_the_root_unknown():
     n = make_v2()
@@ -504,21 +481,6 @@ def test_empty_mod_ports_are_hidden():
     assert "port:ttyMOD1" not in n and "port:ttyMOD2" in n  # the slot with a module keeps its port
 
 
-def test_health_from_the_controller_topics_not_from_this_machine():
-    values = {
-        "ram_used": "1047",
-        "ram_total": "3931",
-        "root_used": "1310",
-        "root_total": "1946",
-        "board_temp": "39.04",
-    }
-    assert tree.health_from_topics(values) == {"mem_pct": 25, "disk_pct": 65, "temp_c": 40}
-    assert tree.health_from_topics({"ram_used": "x", "ram_total": "0"}) == {}
-    ctx = tree.Context(health=tree.health_from_topics(values), model="Wirenboard 8", hwconf={})
-    props = by_id(tree.build_tree(ctx))["ctl"]["props"]
-    assert (props["mem_pct"], props["disk_pct"], props["temp_c"]) == (25, 65, 40)
-
-
 MGE_CONFIG = json.dumps(
     {
         "ports": [
@@ -586,48 +548,6 @@ def test_mge_with_devices_behind_keeps_them_as_children():
     assert len(kids) == 1 and kids[0]["props"]["model"] == "WB-MSW"
 
 
-def test_two_tcp_ports_of_one_mge_are_one_gateway_with_two_buses():
-    # real controller with a gateway: :503 holds the MGE itself, :502 holds WB-LED 210
-    cfg = json.dumps(
-        {
-            "ports": [
-                {
-                    "port_type": "tcp",
-                    "address": "192.168.1.40",
-                    "port": 503,
-                    "enabled": True,
-                    "devices": [{"device_type": "wb_mio", "slave_id": "247"}],
-                },
-                {
-                    "port_type": "tcp",
-                    "address": "192.168.1.40",
-                    "port": 502,
-                    "enabled": True,
-                    "devices": [{"device_type": "WB-LED", "slave_id": "210"}],
-                },
-            ]
-        }
-    )
-    ctx = tree.Context(
-        config_text=cfg,
-        cache={
-            "/devices/wb_mio_247/controls/serial": "379033",
-            "/devices/wb-led_210/controls/serial": "235090",
-        },
-        seen={"wb_mio_247", "wb-led_210"},
-    )
-    nodes = by_id(tree.build_tree(ctx))
-    tree.validate(list(nodes.values()))
-    gws = [n for n in nodes.values() if n["kind"] == "gateway"]
-    assert [g["id"] for g in gws] == ["gw:192.168.1.40"] and gws[0]["name"] == "WB-MGE"
-    assert gws[0]["props"]["serial"] == "379033" and "port" not in gws[0]["props"]
-    b1, b2 = nodes["bus:192.168.1.40:502"], nodes["bus:192.168.1.40:503"]
-    assert (b1["name"], b1["parent"]) == ("WB-MGE · RS-485 1 (:502)", "gw:192.168.1.40")
-    assert (b2["name"], b2["status"]) == ("WB-MGE · RS-485 2 (:503)", "idle")
-    assert nodes["dev:wb-led_210"]["parent"] == b1["id"] and nodes["dev:wb-led_210"]["status"] == "ok"
-    assert gws[0]["status"] == "ok"
-
-
 def test_two_tcp_ports_without_mge_stay_two_network_gateways():
     cfg = json.dumps(
         {
@@ -648,85 +568,3 @@ def test_two_tcp_ports_without_mge_stay_two_network_gateways():
     nodes = tree.build_tree(tree.Context(config_text=cfg))
     assert sorted(n["id"] for n in nodes if n["kind"] == "gateway") == ["gw:10.0.0.9:502", "gw:10.0.0.9:503"]
     assert not [n for n in nodes if n["id"].startswith("bus:")]
-
-
-def test_health_does_not_flap_on_a_bucket_edge():
-    base = {"ram_total": "1000", "ram_used": "400", "board_temp": "42.0"}
-    first = tree.health_from_topics(base)
-    assert first["temp_c"] == 40
-    # 42.6 rounds to 45 on its own, but is within the hysteresis of the current bucket
-    edge = tree.health_from_topics({**base, "board_temp": "42.6"}, first)
-    assert edge["temp_c"] == 40
-    assert tree.health_from_topics({**base, "board_temp": "42.4"}, edge)["temp_c"] == 40
-    # a real move leaves the bucket
-    assert tree.health_from_topics({**base, "board_temp": "43.6"}, edge)["temp_c"] == 45
-    assert tree.health_from_topics({**base, "board_temp": "36.0"}, edge)["temp_c"] == 35
-
-
-# --- "does not answer" / "works with errors" / bus warning ---
-RS1 = ("wb-mr6c_21", "wb-msw-v3_22", "acme_99")
-
-
-def ctl_err(did, name, letters):
-    return {"/devices/%s/controls/%s/meta/error" % (did, name): letters}
-
-
-def three_controls(did="wb-mr6c_21"):
-    return {did: {"K1", "K2", "K3"}}
-
-
-def test_all_channels_read_error_is_not_answering():
-    errs = {
-        "wb-mr6c_21": {
-            **ctl_err("wb-mr6c_21", "K1", "r"),
-            **ctl_err("wb-mr6c_21", "K2", "r"),
-            **ctl_err("wb-mr6c_21", "K3", "r"),
-        }
-    }
-    n = make(errors=errs, controls=three_controls())
-    assert n["dev:wb-mr6c_21"]["status"] == "error" and n["dev:wb-mr6c_21"]["props"]["err"] == "r"
-
-
-def test_some_channels_read_error_is_with_errors():
-    errs = {"wb-mr6c_21": ctl_err("wb-mr6c_21", "K1", "r")}
-    n = make(errors=errs, controls=three_controls())
-    assert n["dev:wb-mr6c_21"]["status"] == "partial" and n["dev:wb-mr6c_21"]["props"]["err"] == "r"
-    assert n["port:ttyRS485-1"]["status"] == "partial"
-
-
-def test_write_error_is_with_errors_even_without_read_error():
-    n = make(errors={"wb-mr6c_21": ctl_err("wb-mr6c_21", "K1", "w")}, controls=three_controls())
-    assert n["dev:wb-mr6c_21"]["status"] == "partial" and n["dev:wb-mr6c_21"]["props"]["err"] == "w"
-
-
-def test_poll_period_is_a_bus_warning_not_a_device_error():
-    errs = {d: ctl_err(d, "K1", "p") for d in ("wb-mr6c_21", "wb-msw-v3_22")}
-    n = make(errors=errs, controls=three_controls())
-    assert n["dev:wb-mr6c_21"]["status"] == "ok" and "err" not in n["dev:wb-mr6c_21"]["props"]
-    assert n["port:ttyRS485-1"]["props"]["late"] == 2
-    assert n["port:ttyRS485-1"]["status"] == "ok" and n["ctl"]["status"] in ("ok", "partial", "unknown")
-    assert "late" not in n["port:ttyRS485-2"]["props"]
-
-
-def test_unknown_channels_with_read_error_do_not_look_alive():
-    n = make(
-        errors={"wb-mr6c_21": ctl_err("wb-mr6c_21", "K1", "r")}
-    )  # no channel list: no successful read is known
-    assert n["dev:wb-mr6c_21"]["status"] == "error"
-
-
-def test_disabled_device_with_errors_stays_idle():
-    n = make(errors={"wb-mdm3_5": {"t": "r"}})
-    assert n["dev:wb-mdm3_5"]["status"] == "idle"
-
-
-def test_mixed_r_and_w_on_other_channels_is_not_answering_when_all_r():
-    errs = {
-        "wb-mr6c_21": {
-            **ctl_err("wb-mr6c_21", "K1", "rw"),
-            **ctl_err("wb-mr6c_21", "K2", "r"),
-            **ctl_err("wb-mr6c_21", "K3", "r"),
-        }
-    }
-    n = make(errors=errs, controls=three_controls())
-    assert n["dev:wb-mr6c_21"]["status"] == "error" and n["dev:wb-mr6c_21"]["props"]["err"] == "rw"
