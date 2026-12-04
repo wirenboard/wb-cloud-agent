@@ -115,14 +115,14 @@ def test_change_right_after_a_put_goes_out_within_fifteen_seconds(collector, clo
     assert dev["status"] in ("error", "partial")
 
 
-def test_change_after_a_quiet_time_goes_out_after_the_debounce_only(collector, clock):
+def test_change_after_a_quiet_time_goes_out_at_once(collector, clock):
     ready(collector, clock)
     sender, send = make_sender(collector, clock, [({}, 200)] * 5)
     sender.step()
     clock.now += 600
     collector.note("/devices/wb-mr6c_21/meta/error", "r")
     delay = run_until_sent(sender, send, clock, 1)
-    assert delay is not None and ts.DEBOUNCE_S <= delay <= ts.DEBOUNCE_S + ts.TICK_S
+    assert delay is not None and delay <= ts.TICK_S
 
 
 def test_flapping_device_gives_at_most_one_put_per_interval(collector, clock):
@@ -138,18 +138,6 @@ def test_flapping_device_gives_at_most_one_put_per_interval(collector, clock):
             sender.step()
     assert send.call_count - 1 <= (clock.now - start) / ts.MIN_SEND_INTERVAL_S + 1
     assert send.call_count > 5  # and it is still reported
-
-
-def test_a_burst_of_changes_is_sent_once_and_not_later_than_the_limit(collector, clock):
-    ready(collector, clock)
-    sender, send = make_sender(collector, clock, [({}, 200)] * 5)
-    sender.step()
-    clock.now += 600
-    for i in range(10):  # a change every second: the debounce never sees silence
-        collector.note("/devices/wb-mr6c_21/meta/error", "r%d" % i)
-        clock.now += 1
-        sender.step()
-    assert send.call_count == 2  # sent at the limit, not after the burst
 
 
 def test_new_broker_session_sends_the_fresh_tree_again(collector, clock):
@@ -222,7 +210,7 @@ def test_failed_build_is_not_a_network_failure_and_keeps_the_change(collector, c
     send.assert_not_called()
     assert sender._backoff == ts.BACKOFF_START_S  # no backoff of the cloud
     monkeypatch.setattr(ts.tree_mod, "validate", lambda _nodes: None)
-    clock.now += ts.MIN_SEND_INTERVAL_S + ts.DEBOUNCE_S
+    clock.now += ts.MIN_SEND_INTERVAL_S
     sender.step()
     assert send.call_count == 1  # the change was not lost
 
@@ -248,7 +236,7 @@ def test_new_broker_session_forgets_what_was_removed(collector, clock):
     clock.now += ts.QUIET_S + 0.1
     ids = {n["id"] for n in collector.build()["nodes"]}
     assert "dev:wb-mr6c_21" in ids  # still from the config, but seen only through MQTT
-    assert collector._seen == {"other"}
+    assert ts._context_fields(collector._retained)["seen"] == {"other"}
 
 
 def test_collector_notes_the_topics_of_the_tree(collector):
@@ -261,14 +249,15 @@ def test_collector_notes_the_topics_of_the_tree(collector):
     n("zigbee2mqtt/bridge/state", json.dumps({"state": "online"}))
     n("zigbee2mqtt/lamp/availability", "offline")
     n("zigbee2mqtt/bridge/devices", "[1, 2]")
-    assert collector._seen == {"d1"} and collector._cache == {"/devices/d1/controls/serial": "5"}
-    assert collector._errors == {"d1": {"/devices/d1/controls/x/meta/error": "r"}}
-    assert collector._zb_online is True and collector._zb_avail == {"lamp": False}
-    assert collector._zb_devices == [1, 2]
-    n("/devices/d1/meta", "")
-    n("/devices/d1/meta/error", "")
-    n("/devices/d1/controls/x/meta/error", "")
-    assert collector._seen == set() and collector._errors == {}
+    fields = ts._context_fields(collector._retained)
+    assert fields["seen"] == {"d1"} and fields["cache"] == {"/devices/d1/controls/serial": "5"}
+    assert fields["errors"] == {"d1": {"/devices/d1/controls/x/meta/error": "r"}}
+    assert fields["zigbee_bridge_online"] is True and fields["zigbee_available"] == {"lamp": False}
+    assert fields["zigbee_devices"] == [1, 2]
+    for topic in ("/devices/d1/meta", "/devices/d1/meta/error", "/devices/d1/controls/x/meta/error"):
+        n(topic, "")
+    fields = ts._context_fields(collector._retained)
+    assert fields["seen"] == set() and fields["errors"] == {}
 
 
 def test_hostile_payloads_do_not_raise(collector):
@@ -287,7 +276,7 @@ def test_on_connect_resets_and_subscribes(collector):
     client = MagicMock()
     collector.note("/devices/d1/meta", "{}")
     ts._make_on_connect(collector)(client, None, None, 0)
-    assert collector._seen == set()
+    assert collector._retained == {}
     assert {c.args[0] for c in client.subscribe.call_args_list} == set(ts.SUBSCRIPTIONS)
     client.reset_mock()
     ts._make_on_connect(collector)(client, None, None, 5)
@@ -324,6 +313,6 @@ def test_collector_keeps_readable_channels_only(collector):
     n("/devices/d1/controls/K1/meta", json.dumps({"type": "switch"}))
     n("/devices/d1/controls/Btn/meta", json.dumps({"type": "pushbutton"}))
     n("/devices/d1/controls/Bad/meta", "not json")
-    assert collector._controls == {"d1": {"K1"}}
+    assert ts._context_fields(collector._retained)["controls"] == {"d1": {"K1"}}
     n("/devices/d1/controls/K1/meta", "")
-    assert collector._controls == {}
+    assert ts._context_fields(collector._retained)["controls"] == {}

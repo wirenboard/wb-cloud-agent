@@ -3,7 +3,7 @@ Device tree of the controller: collect from the local broker and files, send to 
 
 A separate MQTT client collects the retained topics the tree needs (the main MQTT client of the agent
 unsubscribes after its first message by design). A separate thread builds the tree and sends it with
-``PUT device-tree/``: the whole snapshot, soon after a change (a short debounce, and not more often than
+``PUT device-tree/``: the whole snapshot, soon after a change (not more often than
 ``MIN_SEND_INTERVAL_S``) and once in ``RESEND_S`` or after a new broker session (the cloud heals itself).
 Whether the controller is alive is known to the cloud from its other requests.
 Nothing here may stop the main loop: every failure is logged and retried later.
@@ -24,9 +24,7 @@ from wb.cloud_agent.handlers.curl import CloudNetworkError, CurlInterrupted, do_
 from wb.cloud_agent.settings import AppSettings
 
 ENDPOINT = "device-tree/"
-DEBOUNCE_S = 2.0  # a change is sent after this much silence...
-DEBOUNCE_MAX_S = 5.0  # ...but not later than this after the first change of a burst
-MIN_SEND_INTERVAL_S = 10.0  # whole snapshots go at most this often, however much a device flaps
+MIN_SEND_INTERVAL_S = 10.0  # a change goes out at once, but whole snapshots at most this often
 RESEND_S = 6 * 3600.0  # the unchanged tree is sent again this often
 NOT_SUPPORTED_RETRY_S = 6 * 3600.0  # the cloud answered 404: it has no such endpoint yet
 BACKOFF_START_S = 15.0
@@ -69,15 +67,59 @@ SUBSCRIPTIONS = (
 )
 
 
+def _loads(payload: str):
+    try:
+        return json.loads(payload)
+    except (ValueError, RecursionError):
+        return None
+
+
 def _zigbee_state(payload: str) -> Optional[str]:
-    try:  # "online" or {"state": "online"}
-        value = json.loads(payload)
-    except ValueError:
+    value = _loads(payload)  # "online" or {"state": "online"}
+    if value is None:
         value = payload
     return value.get("state") if isinstance(value, dict) else value
 
 
-class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one field per source of the tree
+def _relevant(topic: str) -> bool:
+    if topic in (tree_mod.DM_STATE_TOPIC, ZIGBEE_BRIDGE_DEVICES, ZIGBEE_BRIDGE_STATE):
+        return True
+    if VALUE_TOPIC_RE.match(topic):
+        return topic.endswith(VALUE_SUFFIXES)
+    return any(r.match(topic) for r in (META_TOPIC_RE, CONTROL_META_RE, ERROR_TOPIC_RE, ZIGBEE_AVAIL_RE))
+
+
+def _context_fields(retained: dict[str, str]) -> dict:  # pylint: disable=too-many-locals
+    """What the collectors need, parsed from the retained topics (hostile payloads are skipped)."""
+    fields: dict = {"cache": {}, "errors": {}, "controls": {}, "seen": set(), "zigbee_available": {}}
+    for topic, payload in retained.items():
+        if (m := META_TOPIC_RE.match(topic)) is not None:
+            fields["seen"].add(m.group(1))
+        elif (m := CONTROL_META_RE.match(topic)) is not None:
+            meta = _loads(payload)
+            names = fields["controls"].setdefault(m.group(1), set())
+            if isinstance(meta, dict) and meta.get("type") != "pushbutton":
+                if len(names) < MAX_CONTROLS_PER_DEVICE:
+                    names.add(m.group(2))
+        elif (m := ERROR_TOPIC_RE.match(topic)) is not None:
+            fields["errors"].setdefault(m.group(1), {})[topic] = payload
+        elif topic == tree_mod.DM_STATE_TOPIC:
+            fields["dm_devices"] = tree_mod.parse_dm_state(payload)
+        elif topic == ZIGBEE_BRIDGE_DEVICES:
+            devices = _loads(payload)
+            fields["zigbee_devices"] = devices if isinstance(devices, list) else None
+        elif topic == ZIGBEE_BRIDGE_STATE:
+            fields["zigbee_bridge_online"] = _zigbee_state(payload) == "online"
+        elif (m := ZIGBEE_AVAIL_RE.match(topic)) is not None:
+            if m.group(1) != "bridge":
+                fields["zigbee_available"][m.group(1)] = _zigbee_state(payload) == "online"
+        else:
+            fields["cache"][topic] = payload
+    fields["controls"] = {d: names for d, names in fields["controls"].items() if names}
+    return fields
+
+
+class TreeCollector:  # pylint: disable=too-many-instance-attributes
     """What MQTT tells about the devices. ``note`` is called on the MQTT thread, ``build`` on the sender's."""
 
     def __init__(self, config_path: str = CONFIG_PATH, clock: Callable[[], float] = time.monotonic):
@@ -89,19 +131,8 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
         self.template_dirs = tree_mod.TEMPLATE_DIRS
         self._clock = clock
         self._lock = threading.Lock()
-        self._cache: dict[str, str] = {}
-        self._errors: dict[str, dict[str, str]] = {}
-        self._controls: dict[str, set] = {}  # device id -> readable channels (push buttons are not)
-        self._seen: set = set()
-        self._zb_devices: Optional[list] = None
-        self._zb_avail: dict[str, bool] = {}
-        self._zb_online: Optional[bool] = None
-        self._dm: dict = {}
+        self._retained: dict[str, str] = {}  # topic -> payload, only the topics the tree needs
         self._dirty = True
-        self._dirty_first: Optional[float] = (
-            None  # when the current burst of changes began, and when it last grew
-        )
-        self._dirty_last: Optional[float] = None
         self.generation = 0  # grows with every new broker session
         self._first_message: Optional[float] = None
         self._last_message: Optional[float] = None
@@ -111,114 +142,24 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
     def reset(self) -> None:
         """A new broker session: retained topics come again; what was removed meanwhile must not linger."""
         with self._lock:
-            self._cache.clear()
-            self._errors.clear()
-            self._controls.clear()
-            self._seen.clear()
-            self._zb_devices = None
-            self._zb_avail.clear()
-            self._zb_online = None
-            self._dm = {}
-            self._mark_dirty()
+            self._retained.clear()
+            self._dirty = True
             self.generation += 1
             self._first_message = self._last_message = None
             self._settled = False
-
-    def _mark_dirty(self) -> None:
-        now = self._clock()
-        self._dirty = True
-        if self._dirty_first is None:
-            self._dirty_first = now
-        self._dirty_last = now
 
     def note(self, topic: str, payload: str) -> None:
         with self._lock:
             self._last_message = self._clock()
             if self._first_message is None:
                 self._first_message = self._last_message
-            if self._note(topic, payload):
-                self._mark_dirty()
-
-    def _note(
-        self, topic: str, payload: str
-    ) -> bool:  # pylint: disable=too-many-return-statements,too-many-branches
-        meta = META_TOPIC_RE.match(topic)
-        if meta is not None:
-            before = len(self._seen)
-            if payload == "":
-                self._seen.discard(meta.group(1))
+            if not _relevant(topic) or self._retained.get(topic, "") == payload:
+                return
+            if payload:
+                self._retained[topic] = payload
             else:
-                self._seen.add(meta.group(1))
-            return len(self._seen) != before
-        ctl = CONTROL_META_RE.match(topic)
-        if ctl is not None:
-            return self._note_control(ctl.group(1), ctl.group(2), payload)
-        err = ERROR_TOPIC_RE.match(topic)
-        if err is not None:
-            errs = self._errors.setdefault(err.group(1), {})
-            if payload == "":
-                changed = errs.pop(topic, None) is not None
-                if not errs:
-                    del self._errors[err.group(1)]
-                return changed
-            changed = errs.get(topic) != payload
-            errs[topic] = payload
-            return changed
-        if topic == tree_mod.DM_STATE_TOPIC:
-            parsed_dm = tree_mod.parse_dm_state(payload) if payload else {}
-            changed = parsed_dm != self._dm
-            self._dm = parsed_dm
-            return changed
-        if topic == ZIGBEE_BRIDGE_DEVICES:
-            try:
-                parsed = json.loads(payload) if payload else None
-            except ValueError:
-                return False
-            devices = parsed if isinstance(parsed, list) else None
-            changed = devices != self._zb_devices
-            self._zb_devices = devices
-            return changed
-        if topic == ZIGBEE_BRIDGE_STATE:
-            online = None if payload == "" else _zigbee_state(payload) == "online"
-            changed = online != self._zb_online
-            self._zb_online = online
-            return changed
-        avail = ZIGBEE_AVAIL_RE.match(topic)
-        if avail is not None and avail.group(1) != "bridge":
-            name = avail.group(1)
-            if payload == "":
-                return self._zb_avail.pop(name, None) is not None
-            online = _zigbee_state(payload) == "online"
-            changed = self._zb_avail.get(name) != online
-            self._zb_avail[name] = online
-            return changed
-        if VALUE_TOPIC_RE.match(topic) and topic.endswith(VALUE_SUFFIXES):
-            if payload == "":
-                return self._cache.pop(topic, None) is not None
-            changed = self._cache.get(topic) != payload
-            self._cache[topic] = payload
-            return changed
-        return False
-
-    def _note_control(self, device: str, control: str, payload: str) -> bool:
-        """Readable channels of a device: it is silent when all of them have a read error."""
-        names = self._controls.get(device, set())
-        try:
-            meta = json.loads(payload) if payload else None
-        except ValueError:
-            meta = None
-        readable = isinstance(meta, dict) and meta.get("type") != "pushbutton"
-        if readable and (control in names or len(names) < MAX_CONTROLS_PER_DEVICE):
-            before = len(names)
-            names.add(control)
-            self._controls[device] = names
-            return len(names) != before
-        if control in names:
-            names.discard(control)
-            if not names:
-                self._controls.pop(device, None)
-            return True
-        return False
+                del self._retained[topic]
+            self._dirty = True
 
     def settled(self) -> bool:
         """Something came and then nothing for QUIET_S (or SETTLE_MAX_S passed): the retained dump is over."""
@@ -230,15 +171,11 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
                 )
             return self._settled
 
-    def burst(self) -> Optional[tuple[float, float]]:
-        """``(first, last)`` times of the changes not built yet, ``None`` when there are none."""
+    def dirty(self) -> bool:
+        """Something changed since the last ``build``: a message, or one of the config files."""
         mtime = self._files_mtime()
         with self._lock:
-            if mtime != self._mtime and not self._dirty:
-                self._mark_dirty()
-            if not self._dirty or self._dirty_first is None or self._dirty_last is None:
-                return None
-            return self._dirty_first, self._dirty_last
+            return self._dirty or mtime != self._mtime
 
     def _files_mtime(self) -> tuple:
         out = []
@@ -259,19 +196,9 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
             config_text = ""
         with self._lock:
             self._dirty = False
-            self._dirty_first = self._dirty_last = None
             self._mtime = mtime
-            ctx = tree_mod.Context(
-                config_text=config_text,
-                cache=dict(self._cache),
-                errors={k: dict(v) for k, v in self._errors.items()},
-                controls={k: set(v) for k, v in self._controls.items()},
-                seen=set(self._seen),
-                zigbee_devices=self._zb_devices,
-                zigbee_available=dict(self._zb_avail),
-                zigbee_bridge_online=self._zb_online,
-                dm_devices=dict(self._dm),
-            )
+            retained = dict(self._retained)
+        ctx = tree_mod.Context(config_text=config_text, **_context_fields(retained))
         ctx.hwconf = tree_mod.read_hwconf(self.hwconf_path)
         ctx.slot_titles = tree_mod.read_slot_titles(self.boards_dir)
         ctx.model = tree_mod.read_model(self.model_path)
@@ -284,7 +211,7 @@ class TreeCollector:  # pylint: disable=too-many-instance-attributes  # one fiel
             tree_mod.validate(nodes)
         except Exception:
             with self._lock:  # the change is not lost: it is built again after the next debounce
-                self._mark_dirty()
+                self._dirty = True
             raise
         return tree_mod.tree_message(nodes)
 
@@ -327,13 +254,8 @@ class TreeSender:  # pylint: disable=too-many-instance-attributes
         if self._message is None or self._generation != self.collector.generation:
             self._build(now)  # a new broker session: the old snapshot is stale
             return
-        burst = self.collector.burst()
-        if burst is None:
-            return
-        first, last = burst
-        quiet = now - last >= DEBOUNCE_S or now - first >= DEBOUNCE_MAX_S
         spaced = self._sent_at is None or now - self._sent_at >= MIN_SEND_INTERVAL_S
-        if quiet and spaced:
+        if spaced and self.collector.dirty():
             self._build(now)
 
     def _build(self, now: float) -> None:
