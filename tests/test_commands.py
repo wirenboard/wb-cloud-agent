@@ -543,10 +543,39 @@ def test_event_loop_asks_again_at_once_after_a_link_event_only(daemon_mqtt, clou
 
     cloud_requests.events.side_effect = fake
     waits = []
-    with patch("threading.Event.wait", side_effect=lambda t=None: waits.append(t) or False):
+    with (
+        patch("wb.cloud_agent.commands.get_manager") as get_manager,
+        patch("threading.Event.wait", side_effect=lambda t=None: waits.append(t) or False),
+    ):
+        get_manager.return_value.destinations = {}  # no incoming links
         run_daemon(DAEMON_OPTIONS)
     assert cloud_requests.events.call_count == 3
     assert len(waits) == 3
     # after a link event only the short gap (cloud allows 25 requests a minute), after the others the full period
     assert 2.0 < waits[0] <= 2.5
     assert waits[1] == waits[2] == 0  # request_period_seconds of the fixture
+
+
+@pytest.mark.usefixtures("daemon_settings")
+def test_event_loop_with_incoming_links_does_not_sleep_the_whole_period(
+    daemon_mqtt, cloud_requests, send_stop
+):
+    """A destination controller must not be deaf for request_period after an empty long-poll."""
+    results = iter([False, "stop"])
+
+    def fake(*_):
+        value = next(results)
+        if value == "stop":
+            send_stop()
+            return False
+        return value
+
+    cloud_requests.events.side_effect = fake
+    waits = []
+    with (
+        patch("wb.cloud_agent.commands.get_manager") as get_manager,
+        patch("threading.Event.wait", side_effect=lambda t=None: waits.append(t) or False),
+    ):
+        get_manager.return_value.destinations = {"link": {}}
+        run_daemon(DAEMON_OPTIONS)
+    assert waits and 2.0 < waits[0] <= 2.5

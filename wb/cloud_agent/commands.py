@@ -215,9 +215,11 @@ def _serve_cloud(settings, mqtt: MQTTCloudAgent, stop_requested: threading.Event
             logging.debug(msg, exc_info=exc_info)
 
         logging.debug("Event request completed in %s ms", int((time.perf_counter() - start) * 1000))
-        if more and conn_state:
-            # a link value is followed by the next request at once, but the cloud lets a controller
-            # make 25 requests a minute: keep a gap, otherwise a busy source gets us a 429 and a 10 s pause
+        if conn_state and (more or links.destinations):
+            # a link value (or any answer on a controller with incoming links: it must not be deaf for
+            # request_period after every empty long-poll) is followed by the next request at once, but the
+            # cloud lets a controller make 25 requests a minute: keep a gap, otherwise a busy source gets
+            # us a 429 and a 10 s pause
             stop_requested.wait(max(0.0, LINK_MIN_REQUEST_GAP_SECONDS - (time.perf_counter() - start)))
         else:
             stop_requested.wait(settings.request_period_seconds)

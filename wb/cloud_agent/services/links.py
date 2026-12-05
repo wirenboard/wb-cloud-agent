@@ -55,6 +55,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         self.clock = clock
         self._lock = threading.RLock()
         self.sources: dict[str, dict] = {}  # link id -> {device, control, value, sent_at, dirty, enabled}
+        self._cloud_failed = False
         self.destinations: dict[str, dict] = {}  # link id -> last payload item
         self.dst_enabled: dict[str, bool] = {}
         self.dst_device: dict[str, str] = {}  # link id -> device name on this controller
@@ -262,6 +263,11 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             now = self.clock()
             if ok:
                 self._cloud_ok_at = now
+                if self._cloud_failed:
+                    # the cloud is back: whatever changed while it was away goes out at once, not at the heartbeat
+                    for source in self.sources.values():
+                        source["dirty"] = True
+            self._cloud_failed = not ok
             offline = not ok and now - self._cloud_ok_at > CLOUD_OFFLINE_AFTER_S
             if offline == self.cloud_offline:
                 return

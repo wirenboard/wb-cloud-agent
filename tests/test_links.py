@@ -484,3 +484,13 @@ def test_make_event_request_says_whether_a_link_event_was_handled(settings, mqtt
 def test_make_event_request_no_content_is_false(settings, mqtt):
     with patch("wb.cloud_agent.handlers.events.do_curl", return_value=(None, 204)):
         assert make_event_request(settings, mqtt) is False
+
+
+def test_sources_are_resent_when_the_cloud_comes_back(manager):
+    manager._add_source(LINK, "d", "c")
+    manager.sources[LINK]["dirty"] = False
+    manager.note_cloud(True)
+    assert manager.sources[LINK]["dirty"] is False  # an ordinary answer changes nothing
+    manager.note_cloud(False)
+    manager.note_cloud(True)
+    assert manager.sources[LINK]["dirty"] is True
