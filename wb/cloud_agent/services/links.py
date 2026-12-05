@@ -4,8 +4,9 @@ Links between controllers through the cloud (Q13.8).
 Source side: the cloud sends `link_sources` (the controls to publish); the agent watches them in the local
 MQTT broker, sends changes with PUT link-values/ (at most once a second per link, the newest value always wins)
 and a heartbeat every LINK_HEARTBEAT_S. Destination side: `link_values` creates the virtual device
-`cloud-link-<id>` with the last value and the status; a write to its `command` control goes back with
-POST link-command/ (the cloud allows it only on links with `allow_command`).
+`cloud-link-<slug>` (the name comes from the cloud) with the last value in a control that looks like the source
+one (type, units, min, max); on links with `allowCommand` a write to `value/on` goes back with
+POST link-command/, otherwise the control is read-only. `value/meta/error` is `r` while the status is not `ok`.
 
 Loops: a control of a device named `cloud-link*` is never published and never written by a command, so a value
 cannot travel through two links in a row.
@@ -22,8 +23,10 @@ from wb.cloud_agent.mqtt import MQTTCloudAgent
 from wb.cloud_agent.settings import AppSettings
 
 LINK_DEVICE_PREFIX = (
-    "cloud-link"  # the destination devices `cloud-link-<id>` and the source device `cloud-link-out`
+    "cloud-link"  # the destination devices `cloud-link-<slug>` and the source device `cloud-link-out`
 )
+META_KEYS = ("type", "units", "min", "max", "precision")  # what of the source control meta is copied
+LINK_TYPES = {"switch", "value", "text", "range", "pushbutton", "temperature", "rel_humidity"}
 SOURCE_DEVICE = "cloud-link-out"
 LINK_MIN_INTERVAL_S = 1.0  # per link, towards the cloud
 LINK_HEARTBEAT_S = 60.0
@@ -49,6 +52,8 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         self.sources: dict[str, dict] = {}  # link id -> {device, control, value, sent_at, dirty, enabled}
         self.destinations: dict[str, dict] = {}  # link id -> last payload item
         self.dst_enabled: dict[str, bool] = {}
+        self.dst_device: dict[str, str] = {}  # link id -> device name on this controller
+        self.dst_command: dict[str, bool] = {}  # link id -> `value/on` is subscribed
         self.src_enabled: dict[str, bool] = {}
         self._command_at: dict[str, float] = {}
         self._worker = None
@@ -91,8 +96,12 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             "value": None,
             "sent_at": None,
             "dirty": False,
+            "meta": None,
         }
         self.src_enabled.setdefault(link_id, True)
+        self.mqtt.subscribe_topic(
+            _topic(device, control) + "/meta", lambda _t, payload, i=link_id: self._on_source_meta(i, payload)
+        )
         self.mqtt.subscribe_topic(
             _topic(device, control), lambda _t, payload, i=link_id: self._on_source(i, payload)
         )
@@ -107,6 +116,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         if source is None:
             return
         self.mqtt.unsubscribe_topic(_topic(source["device"], source["control"]))
+        self.mqtt.unsubscribe_topic(_topic(source["device"], source["control"]) + "/meta")
         self.mqtt.unsubscribe_topic(_topic(SOURCE_DEVICE, f"{link_id}-enabled") + "/on")
         for control in (link_id, f"{link_id}-enabled"):
             self.mqtt.publish_raw(_topic(SOURCE_DEVICE, control) + "/meta", "")
@@ -125,6 +135,26 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
                 source["value"] = payload
                 source["dirty"] = True
 
+    def _on_source_meta(self, link_id: str, payload: str) -> None:
+        """The meta of the source control: the destination shows the same kind of control."""
+        try:
+            raw = json.loads(payload) if payload else {}
+        except ValueError:
+            return
+        if not isinstance(raw, dict):
+            return
+        meta = {
+            key: raw[key] for key in META_KEYS if key in raw and not isinstance(raw[key], (bool, list, dict))
+        }
+        if "type" in meta and meta["type"] not in LINK_TYPES:
+            del meta["type"]
+        with self._lock:
+            source = self.sources.get(link_id)
+            if source is None or source["meta"] == meta:
+                return
+            source["meta"] = meta
+            source["dirty"] = True
+
     def _on_src_enabled(self, link_id: str, payload: str) -> None:
         enabled = payload.strip() == "1"
         with self._lock:
@@ -139,17 +169,20 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         source = self.sources.get(link_id)
         if source is None:
             return
-        self.mqtt.publish_raw(f"/devices/{SOURCE_DEVICE}/meta/name", json.dumps({"en": "Cloud links (out)"}))
+        self.mqtt.publish_raw(
+            f"/devices/{SOURCE_DEVICE}/meta/name",
+            json.dumps({"en": "Cloud links (out)", "ru": "Связи через облако (исходящие)"}),
+        )
         self.mqtt.publish_raw(f"/devices/{SOURCE_DEVICE}/meta/driver", "wb-cloud-agent")
         title = f"{source['device']}/{source['control']}"
         self.mqtt.publish_raw(
             _topic(SOURCE_DEVICE, link_id) + "/meta",
-            json.dumps({"type": "text", "readonly": True, "title": {"en": title}}),
+            json.dumps({"type": "text", "readonly": True, "title": {"en": title, "ru": title}}),
         )
         self.mqtt.publish_raw(_topic(SOURCE_DEVICE, link_id), "publishing" if enabled else "paused")
         self.mqtt.publish_raw(
             _topic(SOURCE_DEVICE, f"{link_id}-enabled") + "/meta",
-            json.dumps({"type": "switch", "title": {"en": f"Publish {title}"}}),
+            json.dumps({"type": "switch", "title": {"en": f"Publish {title}", "ru": f"Передавать {title}"}}),
         )
         self.mqtt.publish_raw(_topic(SOURCE_DEVICE, f"{link_id}-enabled"), "1" if enabled else "0")
 
@@ -165,13 +198,14 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
                 due = source["dirty"] and (age is None or age >= LINK_MIN_INTERVAL_S)
                 heartbeat = age is not None and age >= LINK_HEARTBEAT_S
                 if due or heartbeat or (age is None):
-                    batch.append(
-                        {
-                            "link": link_id,
-                            "value": source["value"],
-                            "ts": datetime.now(timezone.utc).isoformat(),
-                        }
-                    )
+                    entry = {
+                        "link": link_id,
+                        "value": source["value"],
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                    }
+                    if source["meta"] is not None:
+                        entry["meta"] = source["meta"]
+                    batch.append(entry)
                     sent_ids.append(link_id)
         if not batch:
             return 0
@@ -192,9 +226,8 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
                 if source is not None:
                     source["sent_at"] = now
                     # a value that changed while the request ran stays dirty: compare with what was sent
-                    source["dirty"] = source["value"] != next(
-                        b["value"] for b in batch if b["link"] == link_id
-                    )
+                    sent = next(b for b in batch if b["link"] == link_id)
+                    source["dirty"] = source["value"] != sent["value"] or source["meta"] != sent.get("meta")
         self._set_source_error(sent_ids, False)
         return len(batch)
 
@@ -253,6 +286,13 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
 
     # ---- destination side --------------------------------------------------------------------
 
+    @staticmethod
+    def _device_name(item: dict) -> str:
+        name = str(item.get("device") or "")
+        if not name.startswith(LINK_DEVICE_PREFIX + "-") or "/" in name or "#" in name or "+" in name:
+            return f"{LINK_DEVICE_PREFIX}-{item['id']}"  # an old cloud: the id is a valid name too
+        return name
+
     def set_destinations(self, items: list[dict]) -> None:
         """The full state of the incoming links: devices appear, update and disappear with it."""
         wanted = {str(item["id"]): item for item in items}
@@ -260,26 +300,41 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             for link_id in set(self.destinations) - set(wanted):
                 self._remove_destination(link_id)
             for link_id, item in wanted.items():
+                device = self._device_name(item)
+                if link_id in self.destinations and self.dst_device[link_id] != device:
+                    self._remove_destination(link_id)  # the slug has changed: the old device goes away
                 if link_id not in self.destinations:
                     self.dst_enabled.setdefault(link_id, True)
-                    device = f"{LINK_DEVICE_PREFIX}-{link_id}"
-                    self.mqtt.subscribe_topic(
-                        _topic(device, "command") + "/on", lambda _t, p, i=link_id: self._on_command(i, p)
-                    )
+                    self.dst_device[link_id] = device
                     self.mqtt.subscribe_topic(
                         _topic(device, "enabled") + "/on", lambda _t, p, i=link_id: self._on_dst_enabled(i, p)
                     )
                 self.destinations[link_id] = item
+                self._sync_command_subscription(link_id)
                 self._publish_destination(link_id)
 
+    def _sync_command_subscription(self, link_id: str) -> None:
+        """A write to `value/on` is a command only while the cloud allows commands on this link."""
+        device = self.dst_device[link_id]
+        allowed = bool(self.destinations[link_id].get("allowCommand"))
+        if allowed and not self.dst_command.get(link_id):
+            self.mqtt.subscribe_topic(
+                _topic(device, "value") + "/on", lambda _t, p, i=link_id: self._on_command(i, p)
+            )
+        elif not allowed and self.dst_command.get(link_id):
+            self.mqtt.unsubscribe_topic(_topic(device, "value") + "/on")
+        self.dst_command[link_id] = allowed
+
     def _remove_destination(self, link_id: str) -> None:
-        device = f"{LINK_DEVICE_PREFIX}-{link_id}"
+        device = self.dst_device.pop(link_id, f"{LINK_DEVICE_PREFIX}-{link_id}")
         self.destinations.pop(link_id, None)
         self.dst_enabled.pop(link_id, None)
         self._command_at.pop(link_id, None)
-        self.mqtt.unsubscribe_topic(_topic(device, "command") + "/on")
+        if self.dst_command.pop(link_id, False):
+            self.mqtt.unsubscribe_topic(_topic(device, "value") + "/on")
         self.mqtt.unsubscribe_topic(_topic(device, "enabled") + "/on")
-        for control in ("value", "link_status", "source_ts", "command", "enabled"):
+        self.mqtt.publish_raw(_topic(device, "value") + "/meta/error", "")
+        for control in ("value", "link_status", "source_ts", "enabled"):
             self.mqtt.publish_raw(_topic(device, control) + "/meta", "")
             self.mqtt.publish_raw(_topic(device, control), "")
         self.mqtt.publish_raw(f"/devices/{device}/meta/name", "")
@@ -287,36 +342,35 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
 
     def _publish_destination(self, link_id: str) -> None:
         item = self.destinations[link_id]
-        device = f"{LINK_DEVICE_PREFIX}-{link_id}"
+        device = self.dst_device[link_id]
         enabled = self.dst_enabled.get(link_id, True)
         status = item.get("status") or "stale"
         if not enabled:
             status = "disabled"
         title = f"{item.get('device', '')}/{item.get('control', '')}"
         publish = self.mqtt.publish_raw
-        publish(f"/devices/{device}/meta/name", json.dumps({"en": f"Link {title}"}))
+        publish(f"/devices/{device}/meta/name", json.dumps({"en": f"Link {title}", "ru": f"Связь {title}"}))
         publish(f"/devices/{device}/meta/driver", "wb-cloud-agent")
         readonly = {"type": "text", "readonly": True}
-        publish(
-            _topic(device, "value") + "/meta", json.dumps({**readonly, "order": 1, "title": {"en": "Value"}})
-        )
+        source_meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+        value_meta = {"type": "text", **{k: v for k, v in source_meta.items() if k in META_KEYS}}
+        value_meta.update({"readonly": not item.get("allowCommand"), "order": 1})
+        value_meta["title"] = {"en": "Value", "ru": "Значение"}
+        publish(_topic(device, "value") + "/meta", json.dumps(value_meta))
         publish(
             _topic(device, "link_status") + "/meta",
-            json.dumps({**readonly, "order": 2, "title": {"en": "Status"}}),
+            json.dumps({**readonly, "order": 2, "title": {"en": "Status", "ru": "Состояние"}}),
         )
         publish(
             _topic(device, "source_ts") + "/meta",
-            json.dumps({**readonly, "order": 3, "title": {"en": "Source time"}}),
-        )
-        publish(
-            _topic(device, "command") + "/meta",
-            json.dumps({"type": "text", "order": 4, "title": {"en": "Command to source"}}),
+            json.dumps({**readonly, "order": 3, "title": {"en": "Source time", "ru": "Время источника"}}),
         )
         publish(
             _topic(device, "enabled") + "/meta",
-            json.dumps({"type": "switch", "order": 5, "title": {"en": "Enabled"}}),
+            json.dumps({"type": "switch", "order": 5, "title": {"en": "Enabled", "ru": "Включена"}}),
         )
         publish(_topic(device, "link_status"), status)
+        publish(_topic(device, "value") + "/meta/error", "" if status == "ok" else "r")
         publish(_topic(device, "enabled"), "1" if enabled else "0")
         if enabled and item.get("value") is not None:
             publish(_topic(device, "value"), str(item["value"]))
@@ -332,10 +386,12 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         self._put_state(link_id, enabled)
 
     def _on_command(self, link_id: str, payload: str) -> None:
-        """A write to `command`: sent to the source through the cloud, at most once a second per link."""
+        """A write to `value/on`: sent to the source through the cloud, at most once a second per link."""
         now = self.clock()
         with self._lock:
             if link_id not in self.destinations or not self.dst_enabled.get(link_id, True):
+                return
+            if not self.destinations[link_id].get("allowCommand"):
                 return
             last = self._command_at.get(link_id)
             if last is not None and now - last < COMMAND_MIN_INTERVAL_S:

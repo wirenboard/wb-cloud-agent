@@ -145,32 +145,37 @@ def test_source_disabled_locally_publishes_nothing(manager, curl):
     assert curl.call_args_list[-1].kwargs["params"] == {"links": [{"link": LINK, "enabled": False}]}
 
 
-def item(status="ok", value="1"):
+DST = "cloud-link-relay-k1"
+DEV = f"/devices/{DST}"
+
+
+def item(status="ok", value="1", **extra):
     return {
         "id": LINK,
-        "device": "relay",
+        "device": DST,
         "control": "K1",
         "value": value,
         "sourceTs": "2026-12-05T10:00:00+00:00",
         "status": status,
+        **extra,
     }
 
 
 def test_destination_device_is_created_with_value_and_status(manager, mqtt):
     manager.set_destinations([item()])
     topics = published(mqtt)
-    dev = f"/devices/cloud-link-{LINK}"
+    dev = DEV
     assert topics[f"{dev}/controls/value"] == "1"
     assert topics[f"{dev}/controls/link_status"] == "ok"
-    assert json.loads(topics[f"{dev}/meta/name"])["en"] == "Link relay/K1"
+    assert json.loads(topics[f"{dev}/meta/name"])["en"] == f"Link {DST}/K1"
     assert json.loads(topics[f"{dev}/controls/value/meta"])["readonly"] is True
 
 
 def test_destination_without_value_shows_status_only(manager, mqtt):
     manager.set_destinations([{**item("stale"), "value": None}])
     topics = published(mqtt)
-    assert topics[f"/devices/cloud-link-{LINK}/controls/link_status"] == "stale"
-    assert f"/devices/cloud-link-{LINK}/controls/value" not in topics
+    assert topics[f"{DEV}/controls/link_status"] == "stale"
+    assert f"{DEV}/controls/value" not in topics
 
 
 def test_destination_removed_when_link_is_gone(manager, mqtt):
@@ -178,23 +183,24 @@ def test_destination_removed_when_link_is_gone(manager, mqtt):
     mqtt.publish_raw.reset_mock()
     manager.set_destinations([])
     topics = published(mqtt)
-    assert topics[f"/devices/cloud-link-{LINK}/controls/value"] == ""
-    assert topics[f"/devices/cloud-link-{LINK}/meta/name"] == ""
-    mqtt.unsubscribe_topic.assert_any_call(f"/devices/cloud-link-{LINK}/controls/command/on")
+    assert topics[f"{DEV}/controls/value"] == ""
+    assert topics[f"{DEV}/meta/name"] == ""
+    mqtt.unsubscribe_topic.assert_any_call(f"{DEV}/controls/enabled/on")
+    assert topics[f"{DEV}/controls/value/meta/error"] == ""
 
 
 def test_destination_disabled_locally_keeps_old_value_and_tells_the_cloud(manager, mqtt, curl):
     manager.set_destinations([item()])
     manager._on_dst_enabled(LINK, "0")
-    assert published(mqtt)[f"/devices/cloud-link-{LINK}/controls/link_status"] == "disabled"
+    assert published(mqtt)[f"{DEV}/controls/link_status"] == "disabled"
     assert curl.call_args.kwargs["params"] == {"links": [{"link": LINK, "enabled": False}]}
     mqtt.publish_raw.reset_mock()
     manager.set_destinations([item(value="0")])
-    assert f"/devices/cloud-link-{LINK}/controls/value" not in published(mqtt)  # no new value while disabled
+    assert f"{DEV}/controls/value" not in published(mqtt)  # no new value while disabled
 
 
 def test_command_goes_to_cloud_and_is_rate_limited(manager, curl, clock):
-    manager.set_destinations([item()])
+    manager.set_destinations([item(allowCommand=True)])
     with patch("wb.cloud_agent.services.links.threading.Thread") as thread:
         manager._on_command(LINK, "1")
         manager._on_command(LINK, "0")  # same second: dropped
@@ -213,7 +219,7 @@ def test_command_post_body(manager, curl):
 def test_command_for_unknown_link_or_oversize_is_ignored(manager):
     with patch("wb.cloud_agent.services.links.threading.Thread") as thread:
         manager._on_command("nope", "1")
-        manager.set_destinations([item()])
+        manager.set_destinations([item(allowCommand=True)])
         manager._on_command(LINK, "x" * 9000)
         thread.assert_not_called()
 
@@ -254,7 +260,7 @@ def test_republish_after_reconnect(manager, mqtt):
     mqtt.publish_raw.reset_mock()
     manager.republish()
     topics = published(mqtt)
-    assert topics[f"/devices/cloud-link-{LINK}/controls/value"] == "1"
+    assert topics[f"{DEV}/controls/value"] == "1"
     assert topics["/devices/cloud-link-out/controls/s1"] == "publishing"
 
 
@@ -288,3 +294,97 @@ def test_update_link_sources_creates_one_manager(settings):
     first = mqtt.link_manager
     update_link_sources(settings, {"links": []}, mqtt)
     assert mqtt.link_manager is first
+
+
+def test_destination_device_is_named_by_the_cloud_slug(manager, mqtt):
+    manager.set_destinations([item()])
+    assert f"{DEV}/controls/value" in published(mqtt)
+    assert not any(LINK in t for t in published(mqtt))
+
+
+def test_destination_with_a_foreign_name_falls_back_to_the_id(manager, mqtt):
+    manager.set_destinations([{**item(), "device": "evil/../x"}])
+    assert f"/devices/cloud-link-{LINK}/controls/value" in published(mqtt)
+
+
+def test_renamed_slug_moves_the_device(manager, mqtt):
+    manager.set_destinations([item()])
+    mqtt.publish_raw.reset_mock()
+    manager.set_destinations([item(device="cloud-link-new")])
+    topics = published(mqtt)
+    assert topics[f"{DEV}/controls/value"] == ""
+    assert topics["/devices/cloud-link-new/controls/value"] == "1"
+
+
+def test_value_control_copies_the_source_meta(manager, mqtt):
+    manager.set_destinations([item(meta={"type": "switch"}, allowCommand=False)])
+    meta = json.loads(published(mqtt)[f"{DEV}/controls/value/meta"])
+    assert meta["type"] == "switch" and meta["readonly"] is True
+    manager.set_destinations(
+        [item(meta={"type": "value", "units": "V", "min": 0, "max": 10}, allowCommand=True)]
+    )
+    meta = json.loads(published(mqtt)[f"{DEV}/controls/value/meta"])
+    assert (meta["type"], meta["units"], meta["max"], meta["readonly"]) == ("value", "V", 10, False)
+    assert meta["title"]["ru"]
+
+
+def test_error_flag_follows_the_status(manager, mqtt):
+    err = f"{DEV}/controls/value/meta/error"
+    manager.set_destinations([item("ok")])
+    assert published(mqtt)[err] == ""
+    for status in ("stale", "paused", "disabled", "weird"):
+        manager.set_destinations([item(status)])
+        assert published(mqtt)[err] == "r", status
+    manager.set_destinations([item("ok")])
+    assert published(mqtt)[err] == ""
+    manager._on_dst_enabled(LINK, "0")
+    assert published(mqtt)[err] == "r"
+
+
+def test_value_write_is_a_command_only_when_allowed(manager, mqtt):
+    manager.set_destinations([item()])
+    subscribed = [c.args[0] for c in mqtt.subscribe_topic.call_args_list]
+    assert f"{DEV}/controls/value/on" not in subscribed
+    with patch("wb.cloud_agent.services.links.threading.Thread") as thread:
+        manager._on_command(LINK, "1")  # even a stray call is refused
+        thread.assert_not_called()
+    manager.set_destinations([item(allowCommand=True)])
+    assert f"{DEV}/controls/value/on" in [c.args[0] for c in mqtt.subscribe_topic.call_args_list]
+    manager.set_destinations([item(allowCommand=False)])
+    mqtt.unsubscribe_topic.assert_any_call(f"{DEV}/controls/value/on")
+
+
+def test_no_separate_command_control_any_more(manager, mqtt):
+    manager.set_destinations([item(allowCommand=True)])
+    assert not any("/controls/command" in t for t in published(mqtt))
+
+
+def test_source_sends_the_control_meta_and_resends_on_change(manager, curl, clock):
+    manager.set_sources([{"id": LINK, "device": "relay", "control": "K1"}])
+    manager._on_source_meta(
+        LINK, json.dumps({"type": "switch", "title": {"en": "x"}, "order": 3, "readonly": False})
+    )
+    manager._on_source(LINK, "1")
+    manager.flush()
+    entry = curl.call_args.kwargs["params"]["values"][0]
+    assert entry["meta"] == {"type": "switch"}
+    clock.now += 2
+    assert manager.flush() == 0
+    manager._on_source_meta(LINK, json.dumps({"type": "value", "units": "V", "max": 5}))
+    assert manager.flush() == 1
+    assert curl.call_args.kwargs["params"]["values"][0]["meta"] == {"type": "value", "units": "V", "max": 5}
+
+
+@pytest.mark.parametrize("payload", ["not json", "[1]", json.dumps({"type": "exploit", "units": {"a": 1}})])
+def test_bad_source_meta_is_cleaned(manager, curl, payload):
+    manager.set_sources([{"id": LINK, "device": "relay", "control": "K1"}])
+    manager._on_source_meta(LINK, payload)
+    manager._on_source(LINK, "1")
+    manager.flush()
+    entry = curl.call_args.kwargs["params"]["values"][0]
+    assert entry.get("meta", {}) == {}
+
+
+def test_source_subscribes_to_the_meta_topic(manager, mqtt):
+    manager.set_sources([{"id": LINK, "device": "relay", "control": "K1"}])
+    assert "/devices/relay/controls/K1/meta" in [c.args[0] for c in mqtt.subscribe_topic.call_args_list]
