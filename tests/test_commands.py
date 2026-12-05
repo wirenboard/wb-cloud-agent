@@ -546,4 +546,7 @@ def test_event_loop_asks_again_at_once_after_a_link_event_only(daemon_mqtt, clou
     with patch("threading.Event.wait", side_effect=lambda t=None: waits.append(t) or False):
         run_daemon(DAEMON_OPTIONS)
     assert cloud_requests.events.call_count == 3
-    assert len(waits) == 2  # after the non-link answer and after the stop request; none after the link event
+    assert len(waits) == 3
+    # after a link event only the short gap (cloud allows 25 requests a minute), after the others the full period
+    assert 2.0 < waits[0] <= 2.5
+    assert waits[1] == waits[2] == 0  # request_period_seconds of the fixture

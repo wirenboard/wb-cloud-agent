@@ -41,6 +41,9 @@ from wb.cloud_agent.utils import (
 )
 
 
+LINK_MIN_REQUEST_GAP_SECONDS = 2.5  # 60 s / 25 requests per minute (cloud throttle, scope `agent`) + margin
+
+
 def show_providers(_options) -> int:
     provider_names = get_provider_names()
     providers = load_providers_data(provider_names)
@@ -212,7 +215,11 @@ def _serve_cloud(settings, mqtt: MQTTCloudAgent, stop_requested: threading.Event
             logging.debug(msg, exc_info=exc_info)
 
         logging.debug("Event request completed in %s ms", int((time.perf_counter() - start) * 1000))
-        if not (more and conn_state):  # a link value is followed by the next request at once
+        if more and conn_state:
+            # a link value is followed by the next request at once, but the cloud lets a controller
+            # make 25 requests a minute: keep a gap, otherwise a busy source gets us a 429 and a 10 s pause
+            stop_requested.wait(max(0.0, LINK_MIN_REQUEST_GAP_SECONDS - (time.perf_counter() - start)))
+        else:
             stop_requested.wait(settings.request_period_seconds)
     return EXIT_SUCCESS
 
