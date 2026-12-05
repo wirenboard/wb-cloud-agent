@@ -7,6 +7,7 @@ from wb.cloud_agent.handlers.provider import unbind_provider
 from wb.cloud_agent.mqtt import MQTTCloudAgent
 from wb.cloud_agent.services.activation import update_activation_link
 from wb.cloud_agent.services.diagnostics import fetch_diagnostics
+from wb.cloud_agent.services.links import apply_link_cmd, update_link_sources, update_link_values
 from wb.cloud_agent.services.metrics import update_metrics_config
 from wb.cloud_agent.services.tunnel import update_tunnel_config
 from wb.cloud_agent.settings import AppSettings
@@ -17,6 +18,9 @@ HANDLERS = {
     "update_metrics_config": update_metrics_config,
     "fetch_diagnostics": fetch_diagnostics,
     "delete_provider": unbind_provider,
+    "link_values": update_link_values,
+    "link_sources": update_link_sources,
+    "link_cmd": apply_link_cmd,
 }
 
 NON_CRITICAL_EVENTS = {

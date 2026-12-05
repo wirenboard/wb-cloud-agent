@@ -360,3 +360,38 @@ def test_update_providers_list(mqtt_cloud_agent):
     mqtt_cloud_agent.client.publish.assert_called_once_with(
         "/wb-cloud-agent/providers", "provider1,provider2", retain=True, qos=2
     )
+
+
+def test_extra_subscription_gets_its_messages_and_survives_reconnect(mqtt_cloud_agent, mock_mqtt_client):
+    got = []
+    mqtt_cloud_agent.client.is_connected.return_value = True
+    mqtt_cloud_agent.subscribe_topic(
+        "/devices/a/controls/b", lambda topic, payload: got.append((topic, payload))
+    )
+    mqtt_cloud_agent.client.subscribe.assert_called_with("/devices/a/controls/b", qos=1)
+
+    message = MagicMock(topic="/devices/a/controls/b", payload="знач".encode())
+    mqtt_cloud_agent._on_message(None, {"settings": object()}, message)
+    assert got == [("/devices/a/controls/b", "знач")]
+    mqtt_cloud_agent.client.unsubscribe.assert_not_called()  # the HW Revision handler did not run
+
+    mqtt_cloud_agent.client.subscribe.reset_mock()
+    mqtt_cloud_agent._on_connect(None, None, None, 0)
+    mqtt_cloud_agent.client.subscribe.assert_any_call("/devices/a/controls/b", qos=1)
+
+
+def test_failing_subscription_callback_does_not_raise(mqtt_cloud_agent):
+    def bad(_topic, _payload):
+        raise RuntimeError("boom")
+
+    mqtt_cloud_agent.subscribe_topic("/t", bad)
+    mqtt_cloud_agent._on_message(None, {"settings": object()}, MagicMock(topic="/t", payload=b"1"))
+
+
+def test_publish_raw_only_when_connected(mqtt_cloud_agent):
+    mqtt_cloud_agent.client.is_connected.return_value = False
+    mqtt_cloud_agent.publish_raw("/t", "1")
+    mqtt_cloud_agent.client.publish.assert_not_called()
+    mqtt_cloud_agent.client.is_connected.return_value = True
+    mqtt_cloud_agent.publish_raw("/t", "1")
+    mqtt_cloud_agent.client.publish.assert_called_once_with("/t", "1", retain=True, qos=1)

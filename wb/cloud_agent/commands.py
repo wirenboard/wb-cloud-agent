@@ -23,6 +23,7 @@ from wb.cloud_agent.handlers.startup import (
 from wb.cloud_agent.mqtt import MQTTCloudAgent, check_broker_url
 from wb.cloud_agent.services.activation import read_activation_link
 from wb.cloud_agent.services.lifecycle import stop_services_and_del_configs
+from wb.cloud_agent.services.links import get_manager
 from wb.cloud_agent.services.metrics import reconcile_metrics_script
 from wb.cloud_agent.settings import (
     AppSettings,
@@ -176,6 +177,7 @@ def _serve_cloud(settings, mqtt: MQTTCloudAgent, stop_requested: threading.Event
 
     mqtt.publish_ctrl("status", "connecting")
     reconcile_metrics_script(settings)
+    get_manager(settings, mqtt).ensure_worker(stop_requested)
     logging.info("Cloud Agent initialization - OK")
 
     was_connected = False

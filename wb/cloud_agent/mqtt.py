@@ -52,6 +52,10 @@ class MQTTCloudAgent:  # pylint: disable=too-many-instance-attributes  # connect
         # The daemon's stop event: a rejected login ends the daemon through it, at any time.
         self._stop_requested = stop_requested or threading.Event()
         self._message_handler = None
+        # topic -> callback(topic, payload): extra subscriptions (cloud links), restored on every connect
+        self._subscriptions = {}
+        self.link_manager = None  # set by services.links on the first link event
+        self.on_connected = None  # called with no arguments after the state is republished
 
     def start(self, daemon=False):
         """
@@ -93,9 +97,20 @@ class MQTTCloudAgent:  # pylint: disable=too-many-instance-attributes  # connect
                     self._publish_providers()
 
         self.client.subscribe("/devices/system/controls/HW Revision", qos=2)
+        for topic in list(self._subscriptions):
+            self.client.subscribe(topic, qos=1)
+        if self._daemon and self.on_connected:
+            self.on_connected()
 
     def _on_message(self, _client, userdata, message):
         assert "settings" in userdata, "No settings in userdata"
+        callback = self._subscriptions.get(message.topic)
+        if callback is not None:
+            try:
+                callback(message.topic, message.payload.decode("utf-8", errors="replace"))
+            except Exception as exc:  # pylint:disable=broad-exception-caught
+                logging.error("Cannot handle MQTT message %s: %s", message.topic, exc)
+            return
         self.client.unsubscribe("/devices/system/controls/HW Revision")
 
         if self.on_message:
@@ -112,6 +127,21 @@ class MQTTCloudAgent:  # pylint: disable=too-many-instance-attributes  # connect
         except Exception as exc:  # pylint:disable=broad-exception-caught
             # Nothing to retry here: the value is sent again on the next connection.
             logging.error("Cannot handle MQTT message %s: %s", message.topic, exc)
+
+    def publish_raw(self, topic: str, value, retain: bool = True) -> None:
+        """Publish to any topic if the broker is connected; the owner republishes on `on_connected`."""
+        with self._state_lock:
+            if self.client.is_connected():
+                self.client.publish(topic, value, retain=retain, qos=1)
+
+    def subscribe_topic(self, topic: str, callback) -> None:
+        self._subscriptions[topic] = callback
+        if self.client.is_connected():
+            self.client.subscribe(topic, qos=1)
+
+    def unsubscribe_topic(self, topic: str) -> None:
+        if self._subscriptions.pop(topic, None) is not None and self.client.is_connected():
+            self.client.unsubscribe(topic)
 
     def publish_vdev(self):
         with self._state_lock:
