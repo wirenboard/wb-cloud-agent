@@ -181,12 +181,14 @@ def _serve_cloud(settings, mqtt: MQTTCloudAgent, stop_requested: threading.Event
     logging.info("Cloud Agent initialization - OK")
 
     was_connected = False
+    links = get_manager(settings, mqtt)
     while not stop_requested.is_set():
+        more = False
         start = time.perf_counter()
         logging.debug("Sending event request")
 
         try:
-            make_event_request(settings, mqtt)
+            more = bool(make_event_request(settings, mqtt))
             conn_state, msg, exc_info = True, "Cloud Agent is successfully connected to the cloud!", None
 
         except subprocess.TimeoutExpired as exc:
@@ -204,12 +206,14 @@ def _serve_cloud(settings, mqtt: MQTTCloudAgent, stop_requested: threading.Event
             conn_state, msg, exc_info = False, "Error making request to cloud! Retrying...", None
 
         was_connected = handle_connection_state(was_connected, conn_state, msg, mqtt)
+        links.note_cloud(conn_state)
 
         if exc_info is not None:
             logging.debug(msg, exc_info=exc_info)
 
         logging.debug("Event request completed in %s ms", int((time.perf_counter() - start) * 1000))
-        stop_requested.wait(settings.request_period_seconds)
+        if not (more and conn_state):  # a link value is followed by the next request at once
+            stop_requested.wait(settings.request_period_seconds)
     return EXIT_SUCCESS
 
 

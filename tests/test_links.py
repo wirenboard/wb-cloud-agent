@@ -388,3 +388,87 @@ def test_bad_source_meta_is_cleaned(manager, curl, payload):
 def test_source_subscribes_to_the_meta_topic(manager, mqtt):
     manager.set_sources([{"id": LINK, "device": "relay", "control": "K1"}])
     assert "/devices/relay/controls/K1/meta" in [c.args[0] for c in mqtt.subscribe_topic.call_args_list]
+
+
+# ---- Q13.8c: backoff, cloud_offline, no pause after a link event -------------------------------
+
+
+def test_put_errors_back_off_1_2_4_up_to_30_and_reset_on_success(manager, clock):
+    manager.set_sources([{"id": LINK, "device": "relay", "control": "K1"}])
+    manager._on_source(LINK, "1")
+    waits = []
+    with patch("wb.cloud_agent.services.links.do_curl", side_effect=OSError("down")) as bad:
+        for _ in range(8):
+            before = bad.call_count
+            manager.flush()
+            assert bad.call_count == before + 1
+            waits.append(manager._next_put_at - clock.now)
+            clock.now += waits[-1] - 0.1
+            manager.flush()  # still backing off: no request
+            assert bad.call_count == before + 1
+            clock.now += 0.1
+    assert waits == [1, 2, 4, 8, 16, 30, 30, 30]
+    with patch("wb.cloud_agent.services.links.do_curl", return_value=({}, 200)) as ok:
+        assert manager.flush() == 1
+    assert ok.call_count == 1 and manager._backoff == 0
+    manager._on_source(LINK, "2")
+    clock.now += 1
+    with patch("wb.cloud_agent.services.links.do_curl", side_effect=OSError("down")):
+        manager.flush()
+    assert manager._next_put_at - clock.now == 1  # starts from the beginning again
+
+
+def test_cloud_offline_after_50s_without_answer_and_back_at_first_answer(manager, mqtt, clock):
+    manager.set_destinations([item()])
+    manager.note_cloud(False)
+    assert published(mqtt)[f"{DEV}/controls/link_status"] == "ok"
+    clock.now += 49
+    manager.note_cloud(False)
+    assert published(mqtt)[f"{DEV}/controls/link_status"] == "ok"
+    clock.now += 2
+    manager.note_cloud(False)
+    topics = published(mqtt)
+    assert topics[f"{DEV}/controls/link_status"] == "cloud_offline"
+    assert topics[f"{DEV}/controls/value/meta/error"] == "r"
+    manager.note_cloud(True)
+    topics = published(mqtt)
+    assert topics[f"{DEV}/controls/link_status"] == "ok"
+    assert topics[f"{DEV}/controls/value/meta/error"] == ""
+
+
+def test_cloud_offline_is_published_once_and_new_values_keep_it(manager, mqtt, clock):
+    manager.set_destinations([item()])
+    clock.now += 60
+    manager.note_cloud(False)
+    mqtt.publish_raw.reset_mock()
+    manager.note_cloud(False)
+    assert mqtt.publish_raw.call_count == 0
+    manager.set_destinations([item(value="5")])  # a late event must not hide the offline state
+    assert published(mqtt)[f"{DEV}/controls/link_status"] == "cloud_offline"
+
+
+def test_disabled_wins_over_cloud_offline(manager, mqtt, clock):
+    manager.set_destinations([item()])
+    manager._on_dst_enabled(LINK, "0")
+    clock.now += 60
+    manager.note_cloud(False)
+    assert published(mqtt)[f"{DEV}/controls/link_status"] == "disabled"
+
+
+@pytest.mark.parametrize(
+    "code,expected",
+    [("link_values", True), ("link_sources", True), ("link_cmd", True), ("update_tunnel_config", False)],
+)
+def test_make_event_request_says_whether_a_link_event_was_handled(settings, mqtt, code, expected):
+    event = {"id": "e1", "code": code, "payload": {}}
+    with (
+        patch("wb.cloud_agent.handlers.events.do_curl", return_value=(event, 200)),
+        patch("wb.cloud_agent.handlers.events.event_confirm"),
+        patch.dict("wb.cloud_agent.handlers.events.HANDLERS", {code: MagicMock()}),
+    ):
+        assert make_event_request(settings, mqtt) is expected
+
+
+def test_make_event_request_no_content_is_false(settings, mqtt):
+    with patch("wb.cloud_agent.handlers.events.do_curl", return_value=(None, 204)):
+        assert make_event_request(settings, mqtt) is False

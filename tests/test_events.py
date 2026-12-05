@@ -280,7 +280,7 @@ def test_event_delete_controller_invalid_status(settings, mock_subprocess):
 
 def test_make_event_request_no_content(settings, mock_subprocess):
     mock_subprocess(status.NO_CONTENT, "")
-    assert make_event_request(settings, mqtt=MagicMock()) is None
+    assert make_event_request(settings, mqtt=MagicMock()) is False
 
 
 def test_make_event_request_invalid_status(settings, mock_subprocess):

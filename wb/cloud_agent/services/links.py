@@ -33,6 +33,9 @@ LINK_HEARTBEAT_S = 60.0
 MAX_SOURCE_LINKS = 10
 MAX_VALUE_BYTES = 8 * 1024
 COMMAND_MIN_INTERVAL_S = 1.0
+CLOUD_OFFLINE_AFTER_S = 50.0  # no answer to `events/` for this long: the values on the destinations are not fresh
+BACKOFF_MIN_S = 1.0
+BACKOFF_MAX_S = 30.0
 
 
 def is_link_device(device: str) -> bool:
@@ -57,6 +60,10 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         self.src_enabled: dict[str, bool] = {}
         self._command_at: dict[str, float] = {}
         self._worker = None
+        self.cloud_offline = False
+        self._cloud_ok_at = clock()  # the last answer of the cloud (the start counts as one)
+        self._backoff = 0.0  # the pause before the next PUT after errors
+        self._next_put_at = 0.0
         mqtt.on_connected = self.republish
 
     # ---- source side -------------------------------------------------------------------------
@@ -189,6 +196,8 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
     def flush(self) -> int:
         """Send changed values (and heartbeats) to the cloud; returns the number of values sent."""
         now = self.clock()
+        if now < self._next_put_at:  # backing off after errors
+            return 0
         batch, sent_ids = [], []
         with self._lock:
             for link_id, source in self.sources.items():
@@ -219,7 +228,11 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             # dirty stays set: the newest value is sent on the next round
             logging.warning("Cannot send link values: %s", exc)
             self._set_source_error(sent_ids, True)
+            self._backoff = min(max(self._backoff * 2, BACKOFF_MIN_S), BACKOFF_MAX_S)
+            self._next_put_at = now + self._backoff
             return 0
+        self._backoff = 0.0
+        self._next_put_at = 0.0
         with self._lock:
             for link_id in sent_ids:
                 source = self.sources.get(link_id)
@@ -237,6 +250,20 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
                 enabled = self.src_enabled.get(link_id, True)
                 state = "error" if error else ("publishing" if enabled else "paused")
                 self.mqtt.publish_raw(_topic(SOURCE_DEVICE, link_id), state)
+
+    def note_cloud(self, ok: bool) -> None:
+        """The result of the last `events/` request: after CLOUD_OFFLINE_AFTER_S without an answer the
+        destinations get `cloud_offline` and `meta/error`, the first answer takes them back."""
+        with self._lock:
+            now = self.clock()
+            if ok:
+                self._cloud_ok_at = now
+            offline = not ok and now - self._cloud_ok_at > CLOUD_OFFLINE_AFTER_S
+            if offline == self.cloud_offline:
+                return
+            self.cloud_offline = offline
+            for link_id in self.destinations:
+                self._publish_destination(link_id)
 
     def _put_state(self, link_id: str, enabled: bool) -> None:
         try:
@@ -345,6 +372,8 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         device = self.dst_device[link_id]
         enabled = self.dst_enabled.get(link_id, True)
         status = item.get("status") or "stale"
+        if self.cloud_offline:
+            status = "cloud_offline"
         if not enabled:
             status = "disabled"
         title = f"{item.get('device', '')}/{item.get('control', '')}"

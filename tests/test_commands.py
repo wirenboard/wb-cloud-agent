@@ -527,3 +527,23 @@ def test_run_daemon_stop_during_event_request_is_not_an_error(daemon_mqtt, cloud
     statuses = [c.args[1] for c in daemon_mqtt.publish_ctrl.call_args_list if c.args[0] == "status"]
     assert "Error making request to cloud! Retrying..." not in statuses
     assert statuses[-1] == "Request interrupted"
+
+
+@pytest.mark.usefixtures("daemon_settings")
+def test_event_loop_asks_again_at_once_after_a_link_event_only(daemon_mqtt, cloud_requests, send_stop):
+    """A link event is followed by the next request without the request_period pause; others wait."""
+    results = iter([True, False, "stop"])
+
+    def fake(*_):
+        value = next(results)
+        if value == "stop":
+            send_stop()
+            return False
+        return value
+
+    cloud_requests.events.side_effect = fake
+    waits = []
+    with patch("threading.Event.wait", side_effect=lambda t=None: waits.append(t) or False):
+        run_daemon(DAEMON_OPTIONS)
+    assert cloud_requests.events.call_count == 3
+    assert len(waits) == 2  # after the non-link answer and after the stop request; none after the link event

@@ -28,12 +28,16 @@ NON_CRITICAL_EVENTS = {
 }
 
 
-def make_event_request(settings: AppSettings, mqtt: MQTTCloudAgent):
+LINK_EVENTS = {"link_values", "link_sources", "link_cmd"}
+
+
+def make_event_request(settings: AppSettings, mqtt: MQTTCloudAgent) -> bool:
+    """Ask for one event; True when a link event was handled: the next request goes without a pause."""
     event_data, http_status = do_curl(settings=settings, method="get", endpoint="events/")
     logging.debug("Checked for new events. Status %s. Data: %s", http_status, event_data)
 
     if http_status == status.NO_CONTENT:
-        return
+        return False
 
     if http_status != status.OK:
         raise ValueError(f"Not a {status.OK} status while retrieving event: {http_status}")
@@ -62,7 +66,7 @@ def make_event_request(settings: AppSettings, mqtt: MQTTCloudAgent):
                 event_id,
             )
             event_confirm(settings, event_id, applied=False)
-            return
+            return False
     else:
         logging.warning(
             "Got an unknown event '%s' with id %s. Try to update wb-cloud-agent package.", code, event_id
@@ -71,6 +75,7 @@ def make_event_request(settings: AppSettings, mqtt: MQTTCloudAgent):
     logging.debug("Event '%s' handled successfully, event id %s", code, event_id)
 
     event_confirm(settings, event_id)
+    return code in LINK_EVENTS
 
 
 def event_confirm(settings: AppSettings, event_id: str, applied: bool = True) -> None:
