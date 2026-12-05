@@ -75,6 +75,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
     def set_sources(self, items: list[dict]) -> None:
         """The full list of links this controller publishes (the event overwrites the previous one)."""
         wanted = {}
+        enabled_in = {}  # the cloud keeps the switch: a restarted agent starts from it
         for item in items:
             device, control = str(item.get("device", "")), str(item.get("control", ""))
             if is_link_device(device):
@@ -89,6 +90,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
                 logging.warning("More than %d outgoing links: the rest is ignored", MAX_SOURCE_LINKS)
                 break
             wanted[str(item["id"])] = (device, control)
+            enabled_in[str(item["id"])] = item.get("enabled") is not False
         with self._lock:
             for link_id in set(self.sources) - set(wanted):
                 self._drop_source(link_id)
@@ -98,9 +100,9 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
                     continue
                 if known:
                     self._drop_source(link_id)
-                self._add_source(link_id, device, control)
+                self._add_source(link_id, device, control, enabled_in[link_id])
 
-    def _add_source(self, link_id: str, device: str, control: str) -> None:
+    def _add_source(self, link_id: str, device: str, control: str, enabled: bool = True) -> None:
         self.sources[link_id] = {
             "device": device,
             "control": control,
@@ -109,7 +111,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             "dirty": False,
             "meta": None,
         }
-        self.src_enabled.setdefault(link_id, True)
+        self.src_enabled.setdefault(link_id, enabled)
         self.mqtt.subscribe_topic(
             _topic(device, control) + "/meta", lambda _t, payload, i=link_id: self._on_source_meta(i, payload)
         )
@@ -344,7 +346,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
                 if link_id in self.destinations and self.dst_device[link_id] != device:
                     self._remove_destination(link_id)  # the slug has changed: the old device goes away
                 if link_id not in self.destinations:
-                    self.dst_enabled.setdefault(link_id, True)
+                    self.dst_enabled.setdefault(link_id, item.get("enabled") is not False)
                     self.dst_device[link_id] = device
                     self.mqtt.subscribe_topic(
                         _topic(device, "enabled") + "/on", lambda _t, p, i=link_id: self._on_dst_enabled(i, p)

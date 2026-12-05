@@ -145,6 +145,16 @@ def test_source_disabled_locally_publishes_nothing(manager, curl):
     assert curl.call_args_list[-1].kwargs["params"] == {"links": [{"link": LINK, "enabled": False}]}
 
 
+def test_restarted_agent_takes_switches_from_the_cloud(manager, mqtt, curl):
+    manager.set_sources([{"id": LINK, "device": "relay", "control": "K1", "enabled": False}])
+    assert manager.src_enabled[LINK] is False
+    assert published(mqtt)["/devices/cloud-link-out/controls/" + LINK + "-enabled"] == "0"
+    manager._on_source(LINK, "1")
+    assert manager.flush() == 0  # paused stays paused after the restart
+    manager.set_destinations([{"id": "d1", "device": "cloud-link-t", "control": "x", "enabled": False}])
+    assert manager.dst_enabled["d1"] is False
+
+
 def test_source_switched_on_again_sends_current_value_at_once(manager, curl):
     manager.set_sources([{"id": LINK, "device": "relay", "control": "K1"}])
     manager._on_source(LINK, "1")
