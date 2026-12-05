@@ -153,7 +153,9 @@ def test_source_switched_on_again_sends_current_value_at_once(manager, curl):
     manager._on_source(LINK, "2")
     assert manager.flush() == 0
     manager._on_src_enabled(LINK, "1")
-    manager.clock = lambda: 1e9  # past the minimum interval, far before the heartbeat is irrelevant: dirty decides
+    manager.clock = (
+        lambda: 1e9
+    )  # past the minimum interval, far before the heartbeat is irrelevant: dirty decides
     assert manager.flush() == 1
 
 
@@ -213,13 +215,60 @@ def test_destination_disabled_locally_keeps_old_value_and_tells_the_cloud(manage
 
 def test_command_goes_to_cloud_and_is_rate_limited(manager, curl, clock):
     manager.set_destinations([item(allowCommand=True)])
-    with patch("wb.cloud_agent.services.links.threading.Thread") as thread:
+    with (
+        patch("wb.cloud_agent.services.links.threading.Thread") as thread,
+        patch("wb.cloud_agent.services.links.threading.Timer"),
+    ):
         manager._on_command(LINK, "1")
-        manager._on_command(LINK, "0")  # same second: dropped
+        manager._on_command(LINK, "0")  # same second: waits for the interval
         assert thread.call_count == 1
         clock.now += 1.5
         manager._on_command(LINK, "0")
         assert thread.call_count == 2
+
+
+def test_slider_commands_over_the_limit_last_one_wins(manager, curl, clock):
+    manager.set_destinations([item(allowCommand=True)])
+    with (
+        patch("wb.cloud_agent.services.links.threading.Thread"),
+        patch("wb.cloud_agent.services.links.threading.Timer") as timer,
+    ):
+        manager._on_command(LINK, "10")
+        manager._on_command(LINK, "20")
+        manager._on_command(LINK, "30")
+        assert timer.call_count == 1  # one timer for the whole burst
+    clock.now += 1.0
+    manager._send_pending(LINK)
+    assert curl.call_args.kwargs["params"] == {"link": LINK, "value": "30"}
+    manager._send_pending(LINK)  # nothing waits any more
+    assert curl.call_count == 1
+
+
+def test_pushbutton_extra_press_is_dropped_not_delayed(manager, clock):
+    manager.set_destinations([item(allowCommand=True, meta={"type": "pushbutton"})])
+    with (
+        patch("wb.cloud_agent.services.links.threading.Thread") as thread,
+        patch("wb.cloud_agent.services.links.threading.Timer") as timer,
+    ):
+        manager._on_command(LINK, "1")
+        manager._on_command(LINK, "1")
+        assert thread.call_count == 1
+        timer.assert_not_called()
+    assert LINK not in manager._command_pending
+
+
+def test_pending_command_is_dropped_when_the_link_is_disabled(manager, curl):
+    manager.set_destinations([item(allowCommand=True)])
+    with (
+        patch("wb.cloud_agent.services.links.threading.Thread"),
+        patch("wb.cloud_agent.services.links.threading.Timer"),
+    ):
+        manager._on_command(LINK, "1")
+        manager._on_command(LINK, "2")
+    manager._on_dst_enabled(LINK, "0")
+    manager._send_pending(LINK)
+    curl.assert_called_once()  # only the state report of the switch, not the command
+    assert "link-command/" not in str(curl.call_args)
 
 
 def test_command_post_body(manager, curl):

@@ -62,6 +62,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         self.dst_command: dict[str, bool] = {}  # link id -> `value/on` is subscribed
         self.src_enabled: dict[str, bool] = {}
         self._command_at: dict[str, float] = {}
+        self._command_pending: dict[str, str] = {}  # link id -> the last command waiting for the interval
         self._worker = None
         self.cloud_offline = False
         self._cloud_ok_at = clock()  # the last answer of the cloud (the start counts as one)
@@ -172,7 +173,9 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
                 return
             self.src_enabled[link_id] = enabled
             if enabled:
-                self.sources[link_id]["dirty"] = True  # the current value goes out at once, not after the heartbeat
+                self.sources[link_id][
+                    "dirty"
+                ] = True  # the current value goes out at once, not after the heartbeat
             self._publish_source_state(link_id)
         self._put_state(link_id, enabled)
 
@@ -367,6 +370,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         self.destinations.pop(link_id, None)
         self.dst_enabled.pop(link_id, None)
         self._command_at.pop(link_id, None)
+        self._command_pending.pop(link_id, None)
         if self.dst_command.pop(link_id, False):
             self.mqtt.unsubscribe_topic(_topic(device, "value") + "/on")
         self.mqtt.unsubscribe_topic(_topic(device, "enabled") + "/on")
@@ -425,21 +429,46 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         self._put_state(link_id, enabled)
 
     def _on_command(self, link_id: str, payload: str) -> None:
-        """A write to `value/on`: sent to the source through the cloud, at most once a second per link."""
+        """A write to `value/on`: sent to the source through the cloud, at most once a second per link.
+
+        A command over the limit is not lost: the last one waits and goes out when the interval passes
+        (a slider ends in the last position). A pushbutton is an action: the extra press is dropped.
+        """
         now = self.clock()
+        if len(payload.encode("utf-8")) > MAX_VALUE_BYTES:
+            return
         with self._lock:
-            if link_id not in self.destinations or not self.dst_enabled.get(link_id, True):
-                return
-            if not self.destinations[link_id].get("allowCommand"):
+            item = self.destinations.get(link_id)
+            if item is None or not self.dst_enabled.get(link_id, True) or not item.get("allowCommand"):
                 return
             last = self._command_at.get(link_id)
             if last is not None and now - last < COMMAND_MIN_INTERVAL_S:
-                logging.warning("Link %s: commands are too frequent, ignored", link_id)
+                if (item.get("meta") or {}).get("type") == "pushbutton":
+                    logging.warning("Link %s: commands are too frequent, ignored", link_id)
+                    return
+                first_wait = link_id not in self._command_pending
+                self._command_pending[link_id] = payload
+                if first_wait:
+                    timer = threading.Timer(
+                        COMMAND_MIN_INTERVAL_S - (now - last), self._send_pending, (link_id,)
+                    )
+                    timer.daemon = True
+                    timer.start()
                 return
             self._command_at[link_id] = now
-        if len(payload.encode("utf-8")) > MAX_VALUE_BYTES:
-            return
+            self._command_pending.pop(link_id, None)
         threading.Thread(target=self._post_command, args=(link_id, payload), daemon=True).start()
+
+    def _send_pending(self, link_id: str) -> None:
+        with self._lock:
+            payload = self._command_pending.pop(link_id, None)
+            item = self.destinations.get(link_id)
+            if payload is None or item is None or not self.dst_enabled.get(link_id, True):
+                return
+            if not item.get("allowCommand"):
+                return
+            self._command_at[link_id] = self.clock()
+        self._post_command(link_id, payload)
 
     def _post_command(self, link_id: str, payload: str) -> None:
         try:
