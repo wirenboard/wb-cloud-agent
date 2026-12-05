@@ -244,9 +244,13 @@ def test_slider_commands_over_the_limit_last_one_wins(manager, curl, clock):
         patch("wb.cloud_agent.services.links.threading.Timer") as timer,
     ):
         manager._on_command(LINK, "10")
+        clock.now += 0.1
         manager._on_command(LINK, "20")
         manager._on_command(LINK, "30")
         assert timer.call_count == 1  # one timer for the whole burst
+        # the cloud lets one command per second in: with the 0.1 s already passed the pending one
+        # goes out later than 1 s after the first, with a margin
+        assert 0.1 + timer.call_args.args[0] > 1.1
     clock.now += 1.0
     manager._send_pending(LINK)
     assert curl.call_args.kwargs["params"] == {"link": LINK, "value": "30"}

@@ -34,7 +34,7 @@ LINK_HEARTBEAT_S = 60.0
 MAX_SOURCE_LINKS = 10
 SLUG_RE = re.compile(r"[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?")
 MAX_VALUE_BYTES = 8 * 1024
-COMMAND_MIN_INTERVAL_S = 1.0
+COMMAND_MIN_INTERVAL_S = 1.25  # the cloud lets 1 command/s per link in: keep a margin
 CLOUD_OFFLINE_AFTER_S = (
     50.0  # no answer to `events/` for this long: the values on the destinations are not fresh
 )
