@@ -546,10 +546,41 @@ def test_make_event_request_no_content_is_false(settings, mqtt):
 
 
 def test_sources_are_resent_when_the_cloud_comes_back(manager):
-    manager._add_source(LINK, "d", "c")
+    manager._add_source(LINK, "d", "c", LINK)
     manager.sources[LINK]["dirty"] = False
     manager.note_cloud(True)
     assert manager.sources[LINK]["dirty"] is False  # an ordinary answer changes nothing
     manager.note_cloud(False)
     manager.note_cloud(True)
     assert manager.sources[LINK]["dirty"] is True
+
+
+def test_source_controls_are_named_by_the_slug(manager, mqtt):
+    manager.set_sources([{"id": LINK, "slug": "temp-hall", "device": "d", "control": "c"}])
+    topics = published(mqtt)
+    assert topics["/devices/cloud-link-out/controls/temp-hall"] == "publishing"
+    assert topics["/devices/cloud-link-out/controls/temp-hall-enabled"] == "1"
+    assert not any(LINK in t for t in topics)
+    manager._on_src_enabled(LINK, "0")
+    assert published(mqtt)["/devices/cloud-link-out/controls/temp-hall"] == "paused"
+    mqtt.publish_raw.reset_mock()
+    manager.set_sources([])
+    assert published(mqtt)["/devices/cloud-link-out/controls/temp-hall"] == ""
+    assert published(mqtt)["/devices/cloud-link-out/controls/temp-hall-enabled/meta"] == ""
+
+
+def test_source_slug_collision_and_bad_slug_fall_back(manager, mqtt):
+    other = "2222222222-aaaa"
+    manager.set_sources(
+        [
+            {"id": LINK, "slug": "t", "device": "d", "control": "c"},
+            {"id": other, "slug": "t", "device": "d", "control": "e"},
+            {"id": "3", "slug": "bad/../x", "device": "d", "control": "f"},
+        ]
+    )
+    assert [s["out"] for s in manager.sources.values()] == ["t", f"t-{other[:8]}", "3"]
+
+
+def test_destination_device_title_is_the_link_name(manager, mqtt):
+    manager.set_destinations([{**item(), "name": "Температура"}])
+    assert "Температура" in json.loads(published(mqtt)[f"{DEV}/meta/name"])["ru"]

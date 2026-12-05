@@ -13,6 +13,7 @@ cannot travel through two links in a row.
 """
 
 import json
+import re
 import logging
 import threading
 import time
@@ -31,6 +32,7 @@ SOURCE_DEVICE = "cloud-link-out"
 LINK_MIN_INTERVAL_S = 1.0  # per link, towards the cloud
 LINK_HEARTBEAT_S = 60.0
 MAX_SOURCE_LINKS = 10
+SLUG_RE = re.compile(r"[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?")
 MAX_VALUE_BYTES = 8 * 1024
 COMMAND_MIN_INTERVAL_S = 1.0
 CLOUD_OFFLINE_AFTER_S = (
@@ -75,6 +77,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
     def set_sources(self, items: list[dict]) -> None:
         """The full list of links this controller publishes (the event overwrites the previous one)."""
         wanted = {}
+        used_names = set()
         enabled_in = {}  # the cloud keeps the switch: a restarted agent starts from it
         for item in items:
             device, control = str(item.get("device", "")), str(item.get("control", ""))
@@ -89,23 +92,30 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             if len(wanted) >= MAX_SOURCE_LINKS:
                 logging.warning("More than %d outgoing links: the rest is ignored", MAX_SOURCE_LINKS)
                 break
-            wanted[str(item["id"])] = (device, control)
+            link_id = str(item["id"])
+            out = str(item.get("slug") or "")
+            if not SLUG_RE.fullmatch(out) or out in used_names:
+                # an old cloud or two links of this controller with the same slug: the id is a valid name too
+                out = f"{out}-{link_id[:8]}" if SLUG_RE.fullmatch(out) else link_id
+            used_names.add(out)
+            wanted[link_id] = (device, control, out)
             enabled_in[str(item["id"])] = item.get("enabled") is not False
         with self._lock:
             for link_id in set(self.sources) - set(wanted):
                 self._drop_source(link_id)
-            for link_id, (device, control) in wanted.items():
+            for link_id, (device, control, out) in wanted.items():
                 known = self.sources.get(link_id)
-                if known and (known["device"], known["control"]) == (device, control):
+                if known and (known["device"], known["control"], known["out"]) == (device, control, out):
                     continue
                 if known:
                     self._drop_source(link_id)
-                self._add_source(link_id, device, control, enabled_in[link_id])
+                self._add_source(link_id, device, control, out, enabled_in[link_id])
 
-    def _add_source(self, link_id: str, device: str, control: str, enabled: bool = True) -> None:
+    def _add_source(self, link_id: str, device: str, control: str, out: str, enabled: bool = True) -> None:
         self.sources[link_id] = {
             "device": device,
             "control": control,
+            "out": out,
             "value": None,
             "sent_at": None,
             "dirty": False,
@@ -119,7 +129,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             _topic(device, control), lambda _t, payload, i=link_id: self._on_source(i, payload)
         )
         self.mqtt.subscribe_topic(
-            _topic(SOURCE_DEVICE, f"{link_id}-enabled") + "/on",
+            _topic(SOURCE_DEVICE, f"{out}-enabled") + "/on",
             lambda _t, payload, i=link_id: self._on_src_enabled(i, payload),
         )
         self._publish_source_state(link_id)
@@ -130,8 +140,9 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             return
         self.mqtt.unsubscribe_topic(_topic(source["device"], source["control"]))
         self.mqtt.unsubscribe_topic(_topic(source["device"], source["control"]) + "/meta")
-        self.mqtt.unsubscribe_topic(_topic(SOURCE_DEVICE, f"{link_id}-enabled") + "/on")
-        for control in (link_id, f"{link_id}-enabled"):
+        out = source["out"]
+        self.mqtt.unsubscribe_topic(_topic(SOURCE_DEVICE, f"{out}-enabled") + "/on")
+        for control in (out, f"{out}-enabled"):
             self.mqtt.publish_raw(_topic(SOURCE_DEVICE, control) + "/meta", "")
             self.mqtt.publish_raw(_topic(SOURCE_DEVICE, control), "")
         self.src_enabled.pop(link_id, None)
@@ -192,16 +203,17 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
         )
         self.mqtt.publish_raw(f"/devices/{SOURCE_DEVICE}/meta/driver", "wb-cloud-agent")
         title = f"{source['device']}/{source['control']}"
+        out = source["out"]
         self.mqtt.publish_raw(
-            _topic(SOURCE_DEVICE, link_id) + "/meta",
+            _topic(SOURCE_DEVICE, out) + "/meta",
             json.dumps({"type": "text", "readonly": True, "title": {"en": title, "ru": title}}),
         )
-        self.mqtt.publish_raw(_topic(SOURCE_DEVICE, link_id), "publishing" if enabled else "paused")
+        self.mqtt.publish_raw(_topic(SOURCE_DEVICE, out), "publishing" if enabled else "paused")
         self.mqtt.publish_raw(
-            _topic(SOURCE_DEVICE, f"{link_id}-enabled") + "/meta",
+            _topic(SOURCE_DEVICE, f"{out}-enabled") + "/meta",
             json.dumps({"type": "switch", "title": {"en": f"Publish {title}", "ru": f"Передавать {title}"}}),
         )
-        self.mqtt.publish_raw(_topic(SOURCE_DEVICE, f"{link_id}-enabled"), "1" if enabled else "0")
+        self.mqtt.publish_raw(_topic(SOURCE_DEVICE, f"{out}-enabled"), "1" if enabled else "0")
 
     def flush(self) -> int:
         """Send changed values (and heartbeats) to the cloud; returns the number of values sent."""
@@ -259,7 +271,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             if link_id in self.sources:
                 enabled = self.src_enabled.get(link_id, True)
                 state = "error" if error else ("publishing" if enabled else "paused")
-                self.mqtt.publish_raw(_topic(SOURCE_DEVICE, link_id), state)
+                self.mqtt.publish_raw(_topic(SOURCE_DEVICE, self.sources[link_id]["out"]), state)
 
     def note_cloud(self, ok: bool) -> None:
         """The result of the last `events/` request: after CLOUD_OFFLINE_AFTER_S without an answer the
@@ -392,7 +404,7 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             status = "cloud_offline"
         if not enabled:
             status = "disabled"
-        title = f"{item.get('device', '')}/{item.get('control', '')}"
+        title = str(item.get("name") or "") or f"{item.get('device', '')}/{item.get('control', '')}"
         publish = self.mqtt.publish_raw
         publish(f"/devices/{device}/meta/name", json.dumps({"en": f"Link {title}", "ru": f"Связь {title}"}))
         publish(f"/devices/{device}/meta/driver", "wb-cloud-agent")
