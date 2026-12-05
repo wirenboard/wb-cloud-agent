@@ -170,6 +170,8 @@ class LinkManager:  # pylint: disable=too-many-instance-attributes  # the state 
             if link_id not in self.sources:
                 return
             self.src_enabled[link_id] = enabled
+            if enabled:
+                self.sources[link_id]["dirty"] = True  # the current value goes out at once, not after the heartbeat
             self._publish_source_state(link_id)
         self._put_state(link_id, enabled)
 

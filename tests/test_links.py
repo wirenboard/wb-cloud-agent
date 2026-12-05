@@ -145,6 +145,18 @@ def test_source_disabled_locally_publishes_nothing(manager, curl):
     assert curl.call_args_list[-1].kwargs["params"] == {"links": [{"link": LINK, "enabled": False}]}
 
 
+def test_source_switched_on_again_sends_current_value_at_once(manager, curl):
+    manager.set_sources([{"id": LINK, "device": "relay", "control": "K1"}])
+    manager._on_source(LINK, "1")
+    assert manager.flush() == 1
+    manager._on_src_enabled(LINK, "0")
+    manager._on_source(LINK, "2")
+    assert manager.flush() == 0
+    manager._on_src_enabled(LINK, "1")
+    manager.clock = lambda: 1e9  # past the minimum interval, far before the heartbeat is irrelevant: dirty decides
+    assert manager.flush() == 1
+
+
 DST = "cloud-link-relay-k1"
 DEV = f"/devices/{DST}"
 
