@@ -33,7 +33,9 @@ LINK_HEARTBEAT_S = 60.0
 MAX_SOURCE_LINKS = 10
 MAX_VALUE_BYTES = 8 * 1024
 COMMAND_MIN_INTERVAL_S = 1.0
-CLOUD_OFFLINE_AFTER_S = 50.0  # no answer to `events/` for this long: the values on the destinations are not fresh
+CLOUD_OFFLINE_AFTER_S = (
+    50.0  # no answer to `events/` for this long: the values on the destinations are not fresh
+)
 BACKOFF_MIN_S = 1.0
 BACKOFF_MAX_S = 30.0
 
