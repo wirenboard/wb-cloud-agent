@@ -5,7 +5,8 @@ wb-cloud-agent (1.10.0) stable; urgency=medium
     by each provider and enables a Match block in sshd for wb-cloud-assistant only; root never accepts
     certificates of the cloud CA. Until a provider sends keys, nothing changes in sshd
   * The sshd drop-in is checked with sshd -t before sshd is reloaded, a rejected config is rolled back
-  * Removing or unbinding a provider drops its keys; removing the package drops the sshd drop-in
+  * Removing or unbinding a provider drops its keys; removing the package or downgrading it below 1.10.0
+    drops the sshd drop-in
 
  -- Arseniy Astafev <arseniy.astafev@wirenboard.com>  Thu, 03 Dec 2026 17:10:00 +0300
 
