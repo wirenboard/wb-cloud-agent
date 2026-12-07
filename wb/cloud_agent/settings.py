@@ -89,6 +89,9 @@ class AppSettings:  # pylint: disable=too-many-instance-attributes disable=too-f
         self.activation_link_config: Path = Path(
             f"{APP_DATA_PROVIDERS_DIR}/{self.provider_name}/activation_link.conf"
         )
+        self.assistant_ssh_config: Path = Path(
+            f"{APP_DATA_PROVIDERS_DIR}/{self.provider_name}/assistant_ssh.json"
+        )
         self.mqtt_prefix: str = f"/devices/system__wb-cloud-agent__{self.provider_name}"
         self.diag_archive: Path = Path("/tmp")
 
@@ -108,6 +111,7 @@ class AppSettings:  # pylint: disable=too-many-instance-attributes disable=too-f
             self.metrics_script,
             self.metrics_vars_config,
             self.metrics_last_uid,
+            self.assistant_ssh_config,
         )
 
     def apply_conf_file(self) -> None:

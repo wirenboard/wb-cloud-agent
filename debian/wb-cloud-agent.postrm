@@ -19,6 +19,15 @@ if [ "$1" = "remove" ]; then
     fi
 fi
 
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if [ -e /etc/ssh/sshd_config.d/wb-cloud-agent-assistant.conf ]; then
+        rm -f /etc/ssh/sshd_config.d/wb-cloud-agent-assistant.conf
+        if [ -d /run/systemd/system ] && systemctl --quiet is-active ssh.service && sshd -t 2>/dev/null; then
+            systemctl reload ssh.service || true
+        fi
+    fi
+fi
+
 if [ "$1" = "purge" ]; then
     rm -f /etc/wb-cloud-agent.conf
     rm -f /etc/wb-cloud-agent.conf.default
