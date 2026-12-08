@@ -1,14 +1,18 @@
+import fcntl
 import grp
 import json
 import logging
+import os
 import pwd
 import re
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from wb.cloud_agent.constants import (
     APP_DATA_PROVIDERS_DIR,
+    ASSISTANT_APPLY_LOCK,
     ASSISTANT_AUTHORIZED_PRINCIPALS,
     ASSISTANT_GROUPS,
     ASSISTANT_HOME,
@@ -19,7 +23,7 @@ from wb.cloud_agent.constants import (
 )
 from wb.cloud_agent.mqtt import MQTTCloudAgent
 from wb.cloud_agent.settings import AppSettings
-from wb.cloud_agent.utils import write_to_file
+from wb.cloud_agent.utils import get_ctrl_serial_number, write_to_file
 
 PUBLIC_KEY_PATTERN = re.compile(r"[a-z0-9@.-]{1,64} [A-Za-z0-9+/]{16,8192}={0,3}( [!-~][ -~]{0,255})?")
 PRINCIPAL_PATTERN = re.compile(r"[A-Za-z0-9._@-]{1,64}")
@@ -41,45 +45,35 @@ Match User {ASSISTANT_USER}
     PermitUserRC no
 """
 
+ProviderStates = dict[Path, Optional[dict]]
+
 
 class AssistantSshError(Exception):
     pass
 
 
 def update_assistant_ssh_ca(settings: AppSettings, payload: dict, _mqtt: MQTTCloudAgent) -> None:
-    """Сохраняет ключи CA и принципалы этого провайдера и пересобирает вход ассистента по SSH."""
+    """Применяет ключи CA и принципалы этого провайдера; состояние сохраняется, только если sshd их принял."""
     keys = _validated(payload.get("caPublicKeys"), PUBLIC_KEY_PATTERN, "CA public key")
     principals = _validated(payload.get("principals"), PRINCIPAL_PATTERN, "principal")
     if keys and not principals:
         raise AssistantSshError("CA public keys came without principals")
+    if keys and not _own_principals(principals):
+        raise AssistantSshError("None of the principals is the serial number of this controller")
 
-    if keys:
-        state = {"ca_public_keys": keys, "principals": principals}
-        write_to_file(settings.assistant_ssh_config, json.dumps(state, indent=4), 0o600)
-    else:
-        settings.assistant_ssh_config.unlink(missing_ok=True)
-
-    apply_assistant_ssh_access()
+    state = {"ca_public_keys": keys, "principals": principals} if keys else None
+    with _apply_lock():
+        _apply({settings.assistant_ssh_config: state})
+        if state:
+            write_to_file(settings.assistant_ssh_config, json.dumps(state, indent=4), 0o600)
+        else:
+            settings.assistant_ssh_config.unlink(missing_ok=True)
 
 
 def apply_assistant_ssh_access() -> None:
-    """Включает вход ассистента в sshd, пока хоть один провайдер прислал ключи CA, иначе выключает его.
-
-    Новый конфиг sshd сначала проверяется `sshd -t`: при ошибке возвращается прежний, а не ломается SSH.
-    При выключении файлы ключей удаляются первыми, чтобы вход пропал даже при сбое перезагрузки sshd.
-    """
-    keys, principals = _collect_providers_state()
-    if keys:
-        ensure_assistant_user()
-        write_to_file(Path(ASSISTANT_TRUSTED_CA_KEYS), "".join(f"{key}\n" for key in keys), 0o644)
-        write_to_file(
-            Path(ASSISTANT_AUTHORIZED_PRINCIPALS), "".join(f"{name}\n" for name in principals), 0o644
-        )
-        _switch_sshd_config(SSHD_CONFIG_TEMPLATE)
-    else:
-        Path(ASSISTANT_TRUSTED_CA_KEYS).unlink(missing_ok=True)
-        Path(ASSISTANT_AUTHORIZED_PRINCIPALS).unlink(missing_ok=True)
-        _switch_sshd_config(None)
+    """Пересобирает вход ассистента из сохранённых состояний провайдеров."""
+    with _apply_lock():
+        _apply({})
 
 
 def reapply_assistant_ssh_access() -> None:
@@ -101,6 +95,7 @@ def ensure_assistant_user() -> None:
                 "adduser",
                 "--system",
                 "--group",
+                "--no-create-home",
                 "--home",
                 ASSISTANT_HOME,
                 "--shell",
@@ -120,6 +115,80 @@ def ensure_assistant_user() -> None:
             _run(["adduser", ASSISTANT_USER, group])
 
 
+@contextmanager
+def _apply_lock() -> Iterator[None]:
+    """У каждого провайдера свой процесс агента, а файлы sshd общие: иначе последний затрёт чужие ключи."""
+    lock_path = Path(ASSISTANT_APPLY_LOCK)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def _apply(overrides: ProviderStates) -> None:
+    """Приводит файлы ключей и drop-in sshd к объединению состояний всех провайдеров.
+
+    При сбое включения откатывается всё. При сбое выключения откатывается только drop-in: без файлов ключей
+    вход уже закрыт, а повторное событие ещё раз попробует перезагрузить sshd.
+    """
+    keys, principals = _collect_providers_state(overrides)
+    enable = bool(keys and principals)
+    config = Path(ASSISTANT_SSHD_CONFIG)
+    desired = {
+        Path(ASSISTANT_TRUSTED_CA_KEYS): "".join(f"{key}\n" for key in keys) if enable else None,
+        Path(ASSISTANT_AUTHORIZED_PRINCIPALS): (
+            "".join(f"{name}\n" for name in principals) if enable else None
+        ),
+        config: SSHD_CONFIG_TEMPLATE if enable else None,
+    }
+    current = {path: path.read_text(encoding="utf-8") if path.exists() else None for path in desired}
+    if desired == current:
+        return
+
+    if enable:
+        if not config.parent.is_dir():
+            raise AssistantSshError(f"{config.parent} is missing, sshd does not read drop-in configs")
+        ensure_assistant_user()
+
+    try:
+        for path, contents in desired.items():
+            _put(path, contents)
+        if desired[config] != current[config]:
+            _run(["sshd", "-t"])
+            _run(["systemctl", "try-reload-or-restart", ASSISTANT_SSHD_SERVICE])
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        for path, contents in current.items():
+            if enable or path == config:
+                _put(path, contents)
+        raise AssistantSshError(
+            f"sshd rejected the assistant access, previous files restored: {exc}"
+        ) from exc
+
+    if not enable and current[config] is not None:
+        _terminate_assistant_sessions()
+    logging.info("Assistant SSH access %s", "enabled" if enable else "disabled")
+
+
+def _put(path: Path, contents: Optional[str]) -> None:
+    if contents is None:
+        path.unlink(missing_ok=True)
+    else:
+        write_to_file(path, contents, 0o644)
+
+
+def _terminate_assistant_sessions() -> None:
+    """Отзыв ключей не рвёт открытые сессии и процессы ассистента, поэтому они завершаются явно."""
+    result = subprocess.run(
+        ["pkill", "-KILL", "-u", ASSISTANT_USER], check=False, capture_output=True, timeout=COMMAND_TIMEOUT
+    )
+    if result.returncode not in (0, 1):
+        logging.warning("Cannot terminate processes of %s: %s", ASSISTANT_USER, result.stderr.strip())
+
+
 def _validated(values: object, pattern: re.Pattern, name: str) -> list[str]:
     if values is None:
         return []
@@ -131,43 +200,34 @@ def _validated(values: object, pattern: re.Pattern, name: str) -> list[str]:
     return sorted(set(values))
 
 
-def _collect_providers_state() -> tuple[list[str], list[str]]:
-    keys: set[str] = set()
-    principals: set[str] = set()
+def _own_principals(principals: list[str]) -> list[str]:
+    """Сертификат пускает только на этот контроллер: принципалы, кроме его серийного номера, отбрасываются."""
+    if not principals:
+        return []
+    serial = get_ctrl_serial_number().upper()
+    return [name for name in principals if name.upper() == serial]
+
+
+def _collect_providers_state(overrides: ProviderStates) -> tuple[list[str], list[str]]:
+    states: ProviderStates = {}
     for state_file in sorted(Path(APP_DATA_PROVIDERS_DIR).glob("*/assistant_ssh.json")):
         try:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
+            states[state_file] = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            logging.warning("Ignoring broken assistant SSH state %s: %s", state_file, exc)
+    states.update(overrides)
+
+    keys: set[str] = set()
+    principals: set[str] = set()
+    for state_file, state in states.items():
+        if not state:
+            continue
+        try:
             keys.update(_validated(state.get("ca_public_keys"), PUBLIC_KEY_PATTERN, "CA public key"))
             principals.update(_validated(state.get("principals"), PRINCIPAL_PATTERN, "principal"))
-        except (OSError, ValueError, AttributeError, AssistantSshError) as exc:
+        except (AttributeError, AssistantSshError) as exc:
             logging.warning("Ignoring broken assistant SSH state %s: %s", state_file, exc)
-    return sorted(keys), sorted(principals)
-
-
-def _switch_sshd_config(contents: Optional[str]) -> None:
-    config = Path(ASSISTANT_SSHD_CONFIG)
-    previous = config.read_text(encoding="utf-8") if config.exists() else None
-    if previous == contents:
-        return
-
-    if contents is None:
-        config.unlink()
-    elif config.parent.is_dir():
-        write_to_file(config, contents, 0o644)
-    else:
-        raise AssistantSshError(f"{config.parent} is missing, sshd does not read drop-in configs")
-
-    try:
-        _run(["sshd", "-t"])
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-        if previous is None:
-            config.unlink(missing_ok=True)
-        else:
-            write_to_file(config, previous, 0o644)
-        raise AssistantSshError(f"sshd rejected {config}, previous config restored: {exc}") from exc
-
-    _run(["systemctl", "try-reload-or-restart", ASSISTANT_SSHD_SERVICE])
-    logging.info("Assistant SSH access %s", "enabled" if contents else "disabled")
+    return sorted(keys), sorted(_own_principals(sorted(principals)))
 
 
 def _run(command: list[str]) -> None:

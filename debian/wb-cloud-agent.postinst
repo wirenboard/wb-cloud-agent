@@ -38,7 +38,7 @@ if [ "$1" = "configure" ]; then
         done
   fi
   if ! getent passwd wb-cloud-assistant >/dev/null; then
-    adduser --system --group --home /var/lib/wb-cloud-assistant --shell /bin/bash \
+    adduser --system --group --no-create-home --home /nonexistent --shell /bin/bash \
       --gecos "Wiren Board Cloud AI assistant" wb-cloud-assistant
   fi
   if getent group systemd-journal >/dev/null; then

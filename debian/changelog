@@ -1,10 +1,14 @@
 wb-cloud-agent (1.10.0) stable; urgency=medium
 
-  * Add the wb-cloud-assistant system user without a password for the SSH sign-in of the cloud AI assistant
-  * New cloud event update_assistant_ssh_ca: the agent stores the CA keys and certificate principals sent
-    by each provider and enables a Match block in sshd for wb-cloud-assistant only; root never accepts
-    certificates of the cloud CA. Until a provider sends keys, nothing changes in sshd
-  * The sshd drop-in is checked with sshd -t before sshd is reloaded, a rejected config is rolled back
+  * Add the wb-cloud-assistant system user without a password and without a home directory for the SSH
+    sign-in of the cloud AI assistant
+  * New cloud event update_assistant_ssh_ca: the agent stores the CA keys sent by each provider and enables
+    a Match block in sshd for wb-cloud-assistant only; root never accepts certificates of the cloud CA.
+    Certificates are accepted only for the serial number of this controller. Until a provider sends keys,
+    nothing changes in sshd
+  * The sshd drop-in is checked with sshd -t before sshd is reloaded; if the check or the reload fails,
+    the key files and the drop-in are restored and the provider state is not saved
+  * Disabling the access terminates running processes of wb-cloud-assistant
   * Removing or unbinding a provider drops its keys; removing the package or downgrading it below 1.10.0
     drops the sshd drop-in
 

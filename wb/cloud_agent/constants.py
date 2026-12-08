@@ -26,9 +26,10 @@ APP_DATA_PROVIDERS_DIR = f"{APP_DATA_DIR}/providers"
 CLOUD_AGENT_URL_POSTFIX = "/api-agent/v1/"
 
 ASSISTANT_USER = "wb-cloud-assistant"
-ASSISTANT_HOME = "/var/lib/wb-cloud-assistant"
+ASSISTANT_HOME = "/nonexistent"
 ASSISTANT_GROUPS = ("systemd-journal",)
 ASSISTANT_SSH_DIR = f"{APP_DATA_DIR}/assistant"
+ASSISTANT_APPLY_LOCK = f"{ASSISTANT_SSH_DIR}/.apply.lock"
 ASSISTANT_TRUSTED_CA_KEYS = f"{ASSISTANT_SSH_DIR}/trusted_user_ca_keys"
 ASSISTANT_AUTHORIZED_PRINCIPALS = f"{ASSISTANT_SSH_DIR}/authorized_principals"
 ASSISTANT_SSHD_CONFIG = "/etc/ssh/sshd_config.d/wb-cloud-agent-assistant.conf"
