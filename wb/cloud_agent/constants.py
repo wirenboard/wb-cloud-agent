@@ -30,6 +30,7 @@ ASSISTANT_HOME = "/nonexistent"
 ASSISTANT_GROUPS = ("systemd-journal",)
 ASSISTANT_SSH_DIR = f"{APP_DATA_DIR}/assistant"
 ASSISTANT_APPLY_LOCK = f"{ASSISTANT_SSH_DIR}/.apply.lock"
+ASSISTANT_FIREWALL = "/usr/lib/wb-cloud-agent/assistant-firewall"
 ASSISTANT_TRUSTED_CA_KEYS = f"{ASSISTANT_SSH_DIR}/trusted_user_ca_keys"
 ASSISTANT_AUTHORIZED_PRINCIPALS = f"{ASSISTANT_SSH_DIR}/authorized_principals"
 ASSISTANT_SSHD_CONFIG = "/etc/ssh/sshd_config.d/wb-cloud-agent-assistant.conf"

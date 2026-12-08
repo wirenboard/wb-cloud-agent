@@ -1,0 +1,25 @@
+#!/bin/sh
+# Ассистенту сеть не нужна, а анонимный локальный MQTT даёт root через wb-rules: режем все его соединения.
+set -e
+
+ASSISTANT_USER=wb-cloud-assistant
+
+uid=$(id -u "$ASSISTANT_USER" 2>/dev/null) || exit 0
+
+for tool in iptables ip6tables; do
+    case "$1" in
+        block)
+            "$tool" -w -C OUTPUT -m owner --uid-owner "$uid" -j REJECT 2>/dev/null \
+                || "$tool" -w -I OUTPUT -m owner --uid-owner "$uid" -j REJECT
+            ;;
+        unblock)
+            while "$tool" -w -C OUTPUT -m owner --uid-owner "$uid" -j REJECT 2>/dev/null; do
+                "$tool" -w -D OUTPUT -m owner --uid-owner "$uid" -j REJECT
+            done
+            ;;
+        *)
+            echo "Usage: $0 block|unblock" >&2
+            exit 2
+            ;;
+    esac
+done

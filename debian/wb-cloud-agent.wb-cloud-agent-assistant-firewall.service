@@ -1,0 +1,11 @@
+[Unit]
+Description=Block network access of the Wiren Board Cloud AI assistant user
+Before=ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/wb-cloud-agent/assistant-firewall block
+
+[Install]
+WantedBy=multi-user.target

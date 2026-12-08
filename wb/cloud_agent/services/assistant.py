@@ -14,6 +14,7 @@ from wb.cloud_agent.constants import (
     APP_DATA_PROVIDERS_DIR,
     ASSISTANT_APPLY_LOCK,
     ASSISTANT_AUTHORIZED_PRINCIPALS,
+    ASSISTANT_FIREWALL,
     ASSISTANT_GROUPS,
     ASSISTANT_HOME,
     ASSISTANT_SSHD_CONFIG,
@@ -146,13 +147,15 @@ def _apply(overrides: ProviderStates) -> None:
         config: SSHD_CONFIG_TEMPLATE if enable else None,
     }
     current = {path: path.read_text(encoding="utf-8") if path.exists() else None for path in desired}
-    if desired == current:
-        return
 
     if enable:
         if not config.parent.is_dir():
             raise AssistantSshError(f"{config.parent} is missing, sshd does not read drop-in configs")
         ensure_assistant_user()
+        _block_assistant_network()
+
+    if desired == current:
+        return
 
     try:
         for path, contents in desired.items():
@@ -171,6 +174,14 @@ def _apply(overrides: ProviderStates) -> None:
     if not enable and current[config] is not None:
         _terminate_assistant_sessions()
     logging.info("Assistant SSH access %s", "enabled" if enable else "disabled")
+
+
+def _block_assistant_network() -> None:
+    """Правило iptables держит юнит с загрузки, но его могли снять: без него вход ассистента не включается."""
+    try:
+        _run([ASSISTANT_FIREWALL, "block"])
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        raise AssistantSshError(f"Cannot block network access of {ASSISTANT_USER}: {exc}") from exc
 
 
 def _put(path: Path, contents: Optional[str]) -> None:

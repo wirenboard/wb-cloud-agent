@@ -18,6 +18,8 @@ CA_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi
 NEXT_CA_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBn5Bq1Wm5XJ2yUU0cE8aaa9ZQK7yq8PFDZfyyNjv3qX"
 SERIAL = "AKIBNL5X"
 RELOAD = ["systemctl", "try-reload-or-restart", "ssh.service"]
+SSHD_CHECK = ["sshd", "-t"]
+BLOCK_NETWORK = ["/usr/lib/wb-cloud-agent/assistant-firewall", "block"]
 
 EXPECTED_SSHD_CONFIG = """# Managed by wb-cloud-agent, do not edit: the file is rewritten by the cloud.
 Match User wb-cloud-assistant
@@ -95,6 +97,16 @@ def commands(run):
     return [call.args[0] for call in run.call_args_list]
 
 
+def fail_on(*failing):
+    """Ломает только названные команды, остальные проходят."""
+
+    def side_effect(command):
+        if command in failing:
+            raise subprocess.CalledProcessError(1, command)
+
+    return side_effect
+
+
 def test_keys_enable_access_for_assistant_only(paths, run, ensure_user):
     settings = provider(paths, "wirenboard.cloud")
 
@@ -106,7 +118,7 @@ def test_keys_enable_access_for_assistant_only(paths, run, ensure_user):
         ca_keys="/var/lib/wb-cloud-agent/assistant/trusted_user_ca_keys",
         principals="/var/lib/wb-cloud-agent/assistant/authorized_principals",
     )
-    assert commands(run) == [["sshd", "-t"], RELOAD]
+    assert commands(run) == [BLOCK_NETWORK, SSHD_CHECK, RELOAD]
     ensure_user.assert_called_once()
     assert json.loads(settings.assistant_ssh_config.read_text(encoding="utf-8")) == {
         "ca_public_keys": [CA_KEY],
@@ -116,14 +128,29 @@ def test_keys_enable_access_for_assistant_only(paths, run, ensure_user):
 
 
 @pytest.mark.usefixtures("ensure_user")
-def test_same_keys_again_do_not_reload_sshd(paths, run):
+def test_same_keys_again_only_recheck_the_network_block(paths, run):
+    """Правило iptables могли снять после перезагрузки или чужим скриптом: повтор события ставит его снова."""
     settings = provider(paths, "wirenboard.cloud")
     enable(settings)
     run.reset_mock()
 
     enable(settings)
 
-    assert not run.called
+    assert commands(run) == [BLOCK_NETWORK]
+
+
+@pytest.mark.usefixtures("ensure_user")
+def test_access_is_not_enabled_without_the_network_block(paths, run):
+    settings = provider(paths, "wirenboard.cloud")
+    run.side_effect = fail_on(BLOCK_NETWORK)
+
+    with pytest.raises(assistant.AssistantSshError):
+        enable(settings)
+
+    assert commands(run) == [BLOCK_NETWORK]
+    assert not paths["sshd_config"].exists()
+    assert not paths["ca_keys"].exists()
+    assert not settings.assistant_ssh_config.exists()
 
 
 @pytest.mark.usefixtures("ensure_user", "run")
@@ -166,7 +193,7 @@ def test_empty_keys_disable_access_and_end_sessions(paths, run, pkill):
     assert not paths["ca_keys"].exists()
     assert not paths["principals"].exists()
     assert not settings.assistant_ssh_config.exists()
-    assert commands(run) == [["sshd", "-t"], RELOAD]
+    assert commands(run) == [SSHD_CHECK, RELOAD]
     assert pkill.call_args.args[0] == ["pkill", "-KILL", "-u", "wb-cloud-assistant"]
 
 
@@ -194,7 +221,7 @@ def test_no_keys_change_nothing(paths, run, ensure_user):
 @pytest.mark.usefixtures("ensure_user")
 def test_rejected_config_is_rolled_back_with_keys_and_state(paths, run):
     settings = provider(paths, "wirenboard.cloud")
-    run.side_effect = subprocess.CalledProcessError(255, ["sshd", "-t"])
+    run.side_effect = fail_on(SSHD_CHECK)
 
     with pytest.raises(assistant.AssistantSshError):
         enable(settings)
@@ -203,13 +230,13 @@ def test_rejected_config_is_rolled_back_with_keys_and_state(paths, run):
     assert not paths["ca_keys"].exists()
     assert not paths["principals"].exists()
     assert not settings.assistant_ssh_config.exists()
-    assert commands(run) == [["sshd", "-t"]]
+    assert commands(run) == [BLOCK_NETWORK, SSHD_CHECK]
 
 
 @pytest.mark.usefixtures("ensure_user")
 def test_rejected_keys_of_one_provider_never_reach_sshd_later(paths, run):
     cloud = provider(paths, "wirenboard.cloud")
-    run.side_effect = subprocess.CalledProcessError(255, ["sshd", "-t"])
+    run.side_effect = fail_on(SSHD_CHECK)
     with pytest.raises(assistant.AssistantSshError):
         enable(cloud)
     run.side_effect = None
@@ -222,7 +249,7 @@ def test_rejected_keys_of_one_provider_never_reach_sshd_later(paths, run):
 @pytest.mark.usefixtures("ensure_user")
 def test_failed_reload_is_rolled_back_and_retried(paths, run):
     settings = provider(paths, "wirenboard.cloud")
-    run.side_effect = [None, subprocess.CalledProcessError(1, RELOAD)]
+    run.side_effect = fail_on(RELOAD)
 
     with pytest.raises(assistant.AssistantSshError):
         enable(settings)
@@ -234,14 +261,14 @@ def test_failed_reload_is_rolled_back_and_retried(paths, run):
     run.reset_mock()
     enable(settings)
 
-    assert commands(run) == [["sshd", "-t"], RELOAD]
+    assert commands(run) == [BLOCK_NETWORK, SSHD_CHECK, RELOAD]
 
 
 @pytest.mark.usefixtures("ensure_user")
 def test_failed_reload_on_disable_keeps_keys_removed(paths, run):
     settings = provider(paths, "wirenboard.cloud")
     enable(settings)
-    run.side_effect = [None, subprocess.CalledProcessError(1, RELOAD)]
+    run.side_effect = fail_on(RELOAD)
 
     with pytest.raises(assistant.AssistantSshError):
         assistant.update_assistant_ssh_ca(settings, {"caPublicKeys": []}, MagicMock())
@@ -253,7 +280,7 @@ def test_failed_reload_on_disable_keeps_keys_removed(paths, run):
 @pytest.mark.usefixtures("ensure_user")
 def test_rejected_config_restores_previous_one(paths, run):
     paths["sshd_config"].write_text("# previous\n")
-    run.side_effect = subprocess.CalledProcessError(255, ["sshd", "-t"])
+    run.side_effect = fail_on(SSHD_CHECK)
 
     with pytest.raises(assistant.AssistantSshError):
         enable(provider(paths, "wirenboard.cloud"))
@@ -380,7 +407,7 @@ def test_unbind_drops_provider_keys(paths):
 def test_unbind_survives_sshd_failure(paths, run):
     settings = unbind_settings(paths)
     enable(settings)
-    run.side_effect = subprocess.CalledProcessError(255, ["sshd", "-t"])
+    run.side_effect = fail_on(SSHD_CHECK)
 
     with (
         patch("wb.cloud_agent.handlers.provider.stop_metrics_health_monitor"),

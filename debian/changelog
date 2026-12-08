@@ -9,6 +9,9 @@ wb-cloud-agent (1.10.0) stable; urgency=medium
   * The sshd drop-in is checked with sshd -t before sshd is reloaded; if the check or the reload fails,
     the key files and the drop-in are restored and the provider state is not saved
   * Disabling the access terminates running processes of wb-cloud-assistant
+  * Every outgoing connection of wb-cloud-assistant processes, local MQTT and web services included, is
+    rejected by an iptables owner rule: the wb-cloud-agent-assistant-firewall unit adds it at boot before
+    sshd, and the agent checks it before enabling the access; removing the package drops the rule
   * Removing or unbinding a provider drops its keys; removing the package or downgrading it below 1.10.0
     drops the sshd drop-in
 
