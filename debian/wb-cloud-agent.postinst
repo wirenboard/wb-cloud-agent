@@ -37,6 +37,13 @@ if [ "$1" = "configure" ]; then
           deb-systemd-invoke disable "$unit" 2>/dev/null || true
         done
   fi
+  if ! getent passwd wb-cloud-assistant >/dev/null; then
+    adduser --system --group --no-create-home --home /nonexistent --shell /bin/bash \
+      --gecos "Wiren Board Cloud AI assistant" wb-cloud-assistant
+  fi
+  if getent group systemd-journal >/dev/null; then
+    adduser wb-cloud-assistant systemd-journal >/dev/null
+  fi
   if should_cleanup "$old" "$new"; then
 
     echo "Cleaning up deprecated wb-cloud-agent service and files"

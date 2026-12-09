@@ -19,6 +19,25 @@ if [ "$1" = "remove" ]; then
     fi
 fi
 
+if [ "$1" = "remove" ] || [ "$1" = "purge" ] || { [ "$1" = "upgrade" ] && dpkg --compare-versions "$2" lt "1.10.0~"; }; then
+    if [ -e /etc/ssh/sshd_config.d/wb-cloud-agent-assistant.conf ]; then
+        rm -f /etc/ssh/sshd_config.d/wb-cloud-agent-assistant.conf
+        if [ -d /run/systemd/system ] && systemctl --quiet is-active ssh.service && sshd -t 2>/dev/null; then
+            systemctl reload ssh.service || true
+        fi
+    fi
+    if assistant_uid=$(id -u wb-cloud-assistant 2>/dev/null); then
+        for tool in iptables ip6tables; do
+            while "$tool" -w -C OUTPUT -m owner --uid-owner "$assistant_uid" -j REJECT 2>/dev/null; do
+                "$tool" -w -D OUTPUT -m owner --uid-owner "$assistant_uid" -j REJECT || break
+            done
+        done
+    fi
+    if [ "$1" = "upgrade" ] && command -v deb-systemd-helper >/dev/null; then
+        deb-systemd-helper purge wb-cloud-agent-assistant-firewall.service >/dev/null || true
+    fi
+fi
+
 if [ "$1" = "purge" ]; then
     rm -f /etc/wb-cloud-agent.conf
     rm -f /etc/wb-cloud-agent.conf.default

@@ -20,6 +20,7 @@ Package: wb-cloud-agent
 Architecture: all
 Depends: ${misc:Depends},
          ${python3:Depends},
+         adduser,
          python3-mqttrpc,
          frpc,
          curl (>= 8.15.0),

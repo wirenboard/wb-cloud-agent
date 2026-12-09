@@ -1,6 +1,7 @@
 wb-cloud-agent.conf etc
 19wb-cloud-agent etc/wb-configs.d
 check-certs.sh usr/lib/wb-cloud-agent
+assistant-firewall usr/lib/wb-cloud-agent
 metrics_collector.py.tpl usr/lib/wb-cloud-agent
 completions/*.bash usr/share/bash-completion/completions
 completions/*.fish usr/share/fish/completions

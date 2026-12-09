@@ -1,3 +1,22 @@
+wb-cloud-agent (1.10.0) stable; urgency=medium
+
+  * Add the wb-cloud-assistant system user without a password and without a home directory for the SSH
+    sign-in of the cloud AI assistant
+  * New cloud event update_assistant_ssh_ca: the agent stores the CA keys sent by each provider and enables
+    a Match block in sshd for wb-cloud-assistant only; root never accepts certificates of the cloud CA.
+    Certificates are accepted only for the serial number of this controller. Until a provider sends keys,
+    nothing changes in sshd
+  * The sshd drop-in is checked with sshd -t before sshd is reloaded; if the check or the reload fails,
+    the key files and the drop-in are restored and the provider state is not saved
+  * Disabling the access terminates running processes of wb-cloud-assistant
+  * Every outgoing connection of wb-cloud-assistant processes, local MQTT and web services included, is
+    rejected by an iptables owner rule: the wb-cloud-agent-assistant-firewall unit adds it at boot before
+    sshd, and the agent checks it before enabling the access; removing the package drops the rule
+  * Removing or unbinding a provider drops its keys; removing the package or downgrading it below 1.10.0
+    drops the sshd drop-in
+
+ -- Arseniy Astafev <arseniy.astafev@wirenboard.com>  Thu, 03 Dec 2026 17:10:00 +0300
+
 wb-cloud-agent (1.9.5) stable; urgency=medium
 
   * Add shell completions
