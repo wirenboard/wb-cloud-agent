@@ -26,8 +26,12 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ] || { [ "$1" = "upgrade" ] && dpkg -
             systemctl reload ssh.service || true
         fi
     fi
+    if command -v nft >/dev/null; then
+        nft delete table inet wb_cloud_assistant 2>/dev/null || true
+    fi
     if assistant_uid=$(id -u wb-cloud-assistant 2>/dev/null); then
-        for tool in iptables ip6tables; do
+        for tool in iptables-legacy ip6tables-legacy; do
+            command -v "$tool" >/dev/null || continue
             while "$tool" -w -C OUTPUT -m owner --uid-owner "$assistant_uid" -j REJECT 2>/dev/null; do
                 "$tool" -w -D OUTPUT -m owner --uid-owner "$assistant_uid" -j REJECT || break
             done

@@ -1,6 +1,8 @@
 [Unit]
 Description=Block network access of the Wiren Board Cloud AI assistant user
 Before=ssh.service
+After=nftables.service
+PartOf=nftables.service
 
 [Service]
 Type=oneshot

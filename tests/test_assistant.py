@@ -129,7 +129,7 @@ def test_keys_enable_access_for_assistant_only(paths, run, ensure_user):
 
 @pytest.mark.usefixtures("ensure_user")
 def test_same_keys_again_only_recheck_the_network_block(paths, run):
-    """Правило iptables могли снять после перезагрузки или чужим скриптом: повтор события ставит его снова."""
+    """Правило nftables могли снять после перезагрузки или чужим скриптом: повтор события ставит его снова."""
     settings = provider(paths, "wirenboard.cloud")
     enable(settings)
     run.reset_mock()
