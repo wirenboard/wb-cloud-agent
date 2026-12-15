@@ -25,6 +25,7 @@ Depends: ${misc:Depends},
          frpc,
          curl (>= 8.15.0),
          mqtt-tools,
+         nftables,
          python3-wb-common (>= 2.4.0~~),
          python3-tabulate,
          wb-utils

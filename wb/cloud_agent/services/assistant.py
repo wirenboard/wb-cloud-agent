@@ -177,7 +177,7 @@ def _apply(overrides: ProviderStates) -> None:
 
 
 def _block_assistant_network() -> None:
-    """Правило iptables держит юнит с загрузки, но его могли снять: без него вход ассистента не включается."""
+    """Правило nftables держит юнит с загрузки, но его могли снять: без него вход ассистента не включается."""
     try:
         _run([ASSISTANT_FIREWALL, "block"])
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:

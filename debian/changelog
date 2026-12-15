@@ -1,3 +1,13 @@
+wb-cloud-agent (1.10.1) stable; urgency=medium
+
+  * The network of wb-cloud-assistant is blocked by an nftables rule instead of iptables: with the
+    nf_tables iptables the owner and REJECT extensions need nft_compat, which the Wiren Board kernel
+    lacks, so wb-cloud-agent-assistant-firewall failed at boot; on bullseye iptables is not installed
+  * The rule is added again after nftables.service flushes the ruleset
+  * The iptables rules of 1.10.0 are removed
+
+ -- Arseniy Astafev <arseniy.astafev@wirenboard.com>  Tue, 15 Dec 2026 15:10:00 +0300
+
 wb-cloud-agent (1.10.0) stable; urgency=medium
 
   * Add the wb-cloud-assistant system user without a password and without a home directory for the SSH

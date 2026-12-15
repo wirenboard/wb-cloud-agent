@@ -3,23 +3,40 @@
 set -e
 
 ASSISTANT_USER=wb-cloud-assistant
+TABLE="inet wb_cloud_assistant"
 
-uid=$(id -u "$ASSISTANT_USER" 2>/dev/null) || exit 0
+remove_legacy_rules() {
+    for tool in iptables-legacy ip6tables-legacy; do
+        command -v "$tool" >/dev/null || continue
+        while "$tool" -w -C OUTPUT -m owner --uid-owner "$1" -j REJECT 2>/dev/null; do
+            "$tool" -w -D OUTPUT -m owner --uid-owner "$1" -j REJECT
+        done
+    done
+}
 
-for tool in iptables ip6tables; do
-    case "$1" in
-        block)
-            "$tool" -w -C OUTPUT -m owner --uid-owner "$uid" -j REJECT 2>/dev/null \
-                || "$tool" -w -I OUTPUT -m owner --uid-owner "$uid" -j REJECT
-            ;;
-        unblock)
-            while "$tool" -w -C OUTPUT -m owner --uid-owner "$uid" -j REJECT 2>/dev/null; do
-                "$tool" -w -D OUTPUT -m owner --uid-owner "$uid" -j REJECT
-            done
-            ;;
-        *)
-            echo "Usage: $0 block|unblock" >&2
-            exit 2
-            ;;
-    esac
-done
+case "$1" in
+    block)
+        uid=$(id -u "$ASSISTANT_USER" 2>/dev/null) || exit 0
+        nft -f - <<EOF
+table $TABLE
+delete table $TABLE
+table $TABLE {
+    chain assistant {
+        type filter hook output priority 0; policy accept;
+        meta skuid $uid reject
+    }
+}
+EOF
+        remove_legacy_rules "$uid"
+        ;;
+    unblock)
+        nft delete table $TABLE 2>/dev/null || true
+        if uid=$(id -u "$ASSISTANT_USER" 2>/dev/null); then
+            remove_legacy_rules "$uid"
+        fi
+        ;;
+    *)
+        echo "Usage: $0 block|unblock" >&2
+        exit 2
+        ;;
+esac
