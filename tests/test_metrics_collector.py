@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import logging
 import signal
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,6 +81,35 @@ def test_rpc_gets_replies_after_broker_reconnect(collector):
         client.on_connect(client, None, {}, 0)
         result = connection.rpc.call("db_logger", "history", "get_values", {"session": session}, timeout=0)
         assert result == {"session": session}
+
+
+def test_regular_cycle_logs_only_at_debug(collector, monkeypatch, tmp_path, caplog):
+    """Цикл без сбоев, с get_channels и статикой, не пишет в журнал контроллера при уровне INFO."""
+    state_file = tmp_path / "last_uid"
+    state_file.write_text("41", encoding="utf-8")
+    monkeypatch.setattr(collector, "STATE_FILE", str(state_file))
+    monkeypatch.setattr(collector.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(collector, "_run_curl", lambda _command, _payload: "204")
+    value = {"device": "metrics", "control": "load15", "uid": 42, "value": "1.25", "timestamp": 1}
+    replies = {
+        "get_channels": {"channels": {"metrics/load15": {}}},
+        "get_values": {"has_more": False, "values": [value]},
+    }
+    rpc = SimpleNamespace(call=lambda **kwargs: replies[kwargs["method"]])
+    client = MagicMock()
+
+    def deliver_retained(topics):
+        callbacks = dict(call.args for call in client.message_callback_add.call_args_list)
+        for topic, _qos in topics:
+            callbacks[topic](client, None, SimpleNamespace(topic=topic, payload=b"1024"))
+
+    client.subscribe.side_effect = deliver_retained
+
+    with caplog.at_level(logging.DEBUG, logger=collector.logger.name):
+        collector.collect_once(rpc, client, catch_up=False)
+
+    assert state_file.read_text(encoding="utf-8") == "42"
+    assert [r.getMessage() for r in caplog.records if r.levelno > logging.DEBUG] == []
 
 
 def test_rejected_login_stops_startup(collector):

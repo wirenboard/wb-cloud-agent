@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover - dependencies are installed on controll
 
 
 # ── Identity ──────────────────────────────────────────────────────────────────────────────
-VERSION = "1.0.11"
+VERSION = "1.0.15"
 CREATED_AT = "$created_at"
 
 # ── Connection / authentication ───────────────────────────────────────────────────────────
@@ -244,10 +244,9 @@ def _get_channel_batches(
 
 
 def log_duration(operation: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Decorator: log at INFO how long the wrapped call took, even when it raises.
+    """Декоратор: пишет в DEBUG длительность вызова, даже если вызов упал.
 
-    Avoids sprinkling ``time.perf_counter()`` around every wb-mqtt-db RPC / HTTP send and
-    surfaces the duration in the journal (e.g. a get_channels that finally answered in 41s).
+    Не INFO: срабатывает в каждом цикле и забивал бы журнал контроллера.
     """
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -257,7 +256,7 @@ def log_duration(operation: str) -> Callable[[Callable[..., Any]], Callable[...,
             try:
                 return func(*args, **kwargs)
             finally:
-                logger.info("%s: %.2fs", operation, time.perf_counter() - start)
+                logger.debug("%s: %.2fs", operation, time.perf_counter() - start)
 
         return wrapper
 
@@ -368,7 +367,7 @@ class MQTTConnection:
 @log_duration("wb-mqtt-db get_channels RPC")
 def get_channels(rpc: Any) -> list[dict[str, Any]]:
     """Get known wb-mqtt-db channels and normalize them to device/control pairs."""
-    logger.info("wb-mqtt-db get_channels RPC call (last seen %d channels)", len(_channels_cache))
+    logger.debug("wb-mqtt-db get_channels RPC call (last seen %d channels)", len(_channels_cache))
     try:
         result = unwrap_rpc_result(
             rpc.call(
@@ -384,7 +383,7 @@ def get_channels(rpc: Any) -> list[dict[str, Any]]:
         raise
     raw_channels = result.get("channels", {})
     channels = normalize_channels(raw_channels)
-    logger.info("Discovered %d metric channels", len(channels))
+    logger.debug("Discovered %d metric channels", len(channels))
     return channels
 
 
@@ -455,7 +454,7 @@ def get_static_values_from_mqtt(mqtt_client: Any) -> list[dict[str, Any]]:
                 }
             )
 
-    logger.info(
+    logger.debug(
         "Fetched %d/%d static values from MQTT retained",
         len(results),
         len(topics),
@@ -479,7 +478,7 @@ def get_values(
         if i > 1 and inter_batch_sleep > 0 and STOP_REQUESTED.wait(inter_batch_sleep):
             # a partial fetch must not be sent: last_uid would skip the channels left unread
             raise StopRequested()
-        logger.info(
+        logger.debug(
             "wb-mqtt-db get_values RPC call %d/%d: channels=%d uid>%d limit=%d",
             i,
             len(channel_batches),
@@ -585,7 +584,7 @@ def send_lines(lines: list[str]) -> None:
     if not lines:
         return
 
-    logger.info("Sending %d ILP lines to %s", len(lines), METRICS_URL)
+    logger.debug("Sending %d ILP lines to %s", len(lines), METRICS_URL)
     # No --fail: curl exits 0 on any completed HTTP transfer; we check http_code ourselves.
     command = [
         "curl",
@@ -621,7 +620,7 @@ def send_lines(lines: list[str]) -> None:
     for attempt in range(SEND_MAX_RETRIES):
         http_code = _run_curl(command, payload)
         if http_code.startswith("2"):
-            logger.info("Metrics sent: HTTP %s", http_code)
+            logger.debug("Metrics sent: HTTP %s", http_code)
             return
         if http_code == "413":
             raise RuntimeError(f"Batch too large (HTTP 413): {len(lines)} lines — reduce SEND_BATCH_SIZE")
@@ -671,12 +670,12 @@ def _send_batches(uid_line_pairs: list[tuple[int, str]], static_lines: list[str]
         batch = uid_line_pairs[batch_start : batch_start + SEND_BATCH_SIZE]
         lines = [line for _, line in batch]
         if i == 0 and static_lines:
-            logger.info("Static values merged into first batch (%d lines)", len(static_lines))
+            logger.debug("Static values merged into first batch (%d lines)", len(static_lines))
             lines = static_lines + lines
         send_lines(lines)
         batch_max_uid = batch[-1][0]
         save_last_uid(batch_max_uid)
-        logger.info("Progress saved: last_uid=%s", batch_max_uid)
+        logger.debug("Progress saved: last_uid=%s", batch_max_uid)
 
 
 def _maybe_refresh_static_lines(mqtt_client: Any, now: float) -> tuple[list[str], bool]:
@@ -708,7 +707,7 @@ def _log_metrics_gap_if_any(last_uid: int, values: list[dict[str, Any]]) -> None
             first_uid - 1,
             lost_count,
         )
-    logger.info("Fetched %d values (uid %s..%s)", len(values), first_uid, max_uid)
+    logger.debug("Fetched %d values (uid %s..%s)", len(values), first_uid, max_uid)
 
 
 def collect_once(rpc: Any, mqtt_client: Any, catch_up: bool) -> bool:
@@ -728,12 +727,12 @@ def collect_once(rpc: Any, mqtt_client: Any, catch_up: bool) -> bool:
     now = time.time()
     static_lines, did_static_refresh = _maybe_refresh_static_lines(mqtt_client, now)
 
-    logger.info("Collecting metrics (last_uid=%s, catch_up=%s)", last_uid, catch_up)
+    logger.debug("Collecting metrics (last_uid=%s, catch_up=%s)", last_uid, catch_up)
     values, has_more = _fetch_new_values(rpc, channels, last_uid, catch_up)
     if not values:
         if static_lines:
             send_lines(static_lines)
-            logger.info("Static values sent (%d lines)", len(static_lines))
+            logger.debug("Static values sent (%d lines)", len(static_lines))
         elif not did_static_refresh:
             logger.debug("No new values since uid=%s", last_uid)
         if did_static_refresh:
