@@ -54,7 +54,7 @@ class AssistantSshError(Exception):
 
 
 def update_assistant_ssh_ca(settings: AppSettings, payload: dict, _mqtt: MQTTCloudAgent) -> None:
-    """Применяет ключи CA и принципалы этого провайдера; состояние сохраняется, только если sshd их принял."""
+    """Apply this provider's CA keys and principals; the state is saved only once sshd accepts them."""
     keys = _validated(payload.get("caPublicKeys"), PUBLIC_KEY_PATTERN, "CA public key")
     principals = _validated(payload.get("principals"), PRINCIPAL_PATTERN, "principal")
     if keys and not principals:
@@ -72,13 +72,13 @@ def update_assistant_ssh_ca(settings: AppSettings, payload: dict, _mqtt: MQTTClo
 
 
 def apply_assistant_ssh_access() -> None:
-    """Пересобирает вход ассистента из сохранённых состояний провайдеров."""
+    """Rebuild the assistant sign-in from the saved states of all providers."""
     with _apply_lock():
         _apply({})
 
 
 def reapply_assistant_ssh_access() -> None:
-    """Для удаления провайдера: сбой sshd не должен мешать отвязке, он только пишется в журнал."""
+    """For provider removal: an sshd failure must not block the unbinding, it is only logged."""
     try:
         apply_assistant_ssh_access()
     except (AssistantSshError, subprocess.SubprocessError, OSError) as exc:
@@ -86,7 +86,7 @@ def reapply_assistant_ssh_access() -> None:
 
 
 def ensure_assistant_user() -> None:
-    """Пользователь создаётся пакетом, но после обновления прошивки /etc/passwd может прийти без него."""
+    """The package creates the user, but after a firmware update /etc/passwd may come without it."""
     try:
         pwd.getpwnam(ASSISTANT_USER)
     except KeyError:
@@ -118,7 +118,7 @@ def ensure_assistant_user() -> None:
 
 @contextmanager
 def _apply_lock() -> Iterator[None]:
-    """У каждого провайдера свой процесс агента, а файлы sshd общие: иначе последний затрёт чужие ключи."""
+    """Agents of different providers share the sshd files: without a lock the last one drops others' keys."""
     lock_path = Path(ASSISTANT_APPLY_LOCK)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -131,10 +131,10 @@ def _apply_lock() -> Iterator[None]:
 
 
 def _apply(overrides: ProviderStates) -> None:
-    """Приводит файлы ключей и drop-in sshd к объединению состояний всех провайдеров.
+    """Bring the key files and the sshd drop-in to the union of the states of all providers.
 
-    При сбое включения откатывается всё. При сбое выключения откатывается только drop-in: без файлов ключей
-    вход уже закрыт, а повторное событие ещё раз попробует перезагрузить sshd.
+    A failed enable rolls everything back. A failed disable rolls back only the drop-in: without the key
+    files the sign-in is already closed, and a repeated event will try to reload sshd again.
     """
     keys, principals = _collect_providers_state(overrides)
     enable = bool(keys and principals)
@@ -177,7 +177,7 @@ def _apply(overrides: ProviderStates) -> None:
 
 
 def _block_assistant_network() -> None:
-    """Правило nftables держит юнит с загрузки, но его могли снять: без него вход ассистента не включается."""
+    """The unit adds the nftables rule at boot, but it may be gone: without it the sign-in is not enabled."""
     try:
         _run([ASSISTANT_FIREWALL, "block"])
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
@@ -192,7 +192,7 @@ def _put(path: Path, contents: Optional[str]) -> None:
 
 
 def _terminate_assistant_sessions() -> None:
-    """Отзыв ключей не рвёт открытые сессии и процессы ассистента, поэтому они завершаются явно."""
+    """Revoked keys leave open assistant sessions and processes alive, so they are killed explicitly."""
     result = subprocess.run(
         ["pkill", "-KILL", "-u", ASSISTANT_USER], check=False, capture_output=True, timeout=COMMAND_TIMEOUT
     )
@@ -212,7 +212,7 @@ def _validated(values: object, pattern: re.Pattern, name: str) -> list[str]:
 
 
 def _own_principals(principals: list[str]) -> list[str]:
-    """Сертификат пускает только на этот контроллер: принципалы, кроме его серийного номера, отбрасываются."""
+    """A certificate signs in only on this controller: principals other than its serial are dropped."""
     if not principals:
         return []
     serial = get_ctrl_serial_number().upper()

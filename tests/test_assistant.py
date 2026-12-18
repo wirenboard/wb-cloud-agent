@@ -98,7 +98,7 @@ def commands(run):
 
 
 def fail_on(*failing):
-    """Ломает только названные команды, остальные проходят."""
+    """Break only the named commands, the others pass."""
 
     def side_effect(command):
         if command in failing:
@@ -129,7 +129,7 @@ def test_keys_enable_access_for_assistant_only(paths, run, ensure_user):
 
 @pytest.mark.usefixtures("ensure_user")
 def test_same_keys_again_only_recheck_the_network_block(paths, run):
-    """Правило nftables могли снять после перезагрузки или чужим скриптом: повтор события ставит его снова."""
+    """The nftables rule may be gone after a reboot or another script: a repeated event adds it again."""
     settings = provider(paths, "wirenboard.cloud")
     enable(settings)
     run.reset_mock()
@@ -371,7 +371,7 @@ def test_missing_group_is_skipped(run):
 
 
 def test_failed_command_raises(pkill):
-    """Без исключения на ненулевом коде проверка sshd -t ничего бы не охраняла."""
+    """Without an exception on a non-zero exit code the sshd -t check would guard nothing."""
     pkill.return_value = subprocess.CompletedProcess(["sshd", "-t"], 255, "", "bad config")
 
     with pytest.raises(subprocess.CalledProcessError):
