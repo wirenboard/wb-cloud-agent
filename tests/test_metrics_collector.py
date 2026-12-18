@@ -84,7 +84,7 @@ def test_rpc_gets_replies_after_broker_reconnect(collector):
 
 
 def test_regular_cycle_logs_only_at_debug(collector, monkeypatch, tmp_path, caplog):
-    """Цикл без сбоев, с get_channels и статикой, не пишет в журнал контроллера при уровне INFO."""
+    """A cycle without failures, with get_channels and static values, writes nothing at INFO."""
     state_file = tmp_path / "last_uid"
     state_file.write_text("41", encoding="utf-8")
     monkeypatch.setattr(collector, "STATE_FILE", str(state_file))
@@ -110,6 +110,31 @@ def test_regular_cycle_logs_only_at_debug(collector, monkeypatch, tmp_path, capl
 
     assert state_file.read_text(encoding="utf-8") == "42"
     assert [r.getMessage() for r in caplog.records if r.levelno > logging.DEBUG] == []
+
+
+def test_empty_wb_mqtt_db_logs_only_at_debug(collector, caplog):
+    """wb-mqtt-db without channels is asked again every cycle, so it stays out of the journal at INFO too."""
+    rpc = SimpleNamespace(call=lambda **kwargs: {"channels": {}})
+
+    with caplog.at_level(logging.DEBUG, logger=collector.logger.name):
+        assert collector.collect_once(rpc, MagicMock(), catch_up=False) is False
+
+    assert [r.getMessage() for r in caplog.records if r.levelno > logging.DEBUG] == []
+
+
+@pytest.mark.parametrize("duration, level", [(29.0, logging.DEBUG), (31.0, logging.WARNING)])
+def test_log_duration_warns_only_about_slow_calls(collector, monkeypatch, caplog, duration, level):
+    """A slow but successful call stays visible at INFO, a usual one goes to DEBUG."""
+    ticks = iter([0.0, duration])
+    monkeypatch.setattr(collector.time, "perf_counter", lambda: next(ticks))
+    timed = collector.log_duration("wb-mqtt-db get_channels RPC", 30)(lambda: None)
+
+    with caplog.at_level(logging.DEBUG, logger=collector.logger.name):
+        timed()
+
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (level, f"wb-mqtt-db get_channels RPC: {duration:.2f}s")
+    ]
 
 
 def test_rejected_login_stops_startup(collector):

@@ -243,10 +243,13 @@ def _get_channel_batches(
     return [channels[start : start + batch_size] for start in range(0, len(channels), batch_size)]
 
 
-def log_duration(operation: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Декоратор: пишет в DEBUG длительность вызова, даже если вызов упал.
+def log_duration(
+    operation: str, slow_after_seconds: float
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorator: log how long the wrapped call took, even when it raises.
 
-    Не INFO: срабатывает в каждом цикле и забивал бы журнал контроллера.
+    A usual duration goes to DEBUG: at INFO it would flood the controller journal every cycle.
+    Longer than slow_after_seconds goes to WARNING, so a slow but successful call stays visible.
     """
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -256,7 +259,9 @@ def log_duration(operation: str) -> Callable[[Callable[..., Any]], Callable[...,
             try:
                 return func(*args, **kwargs)
             finally:
-                logger.debug("%s: %.2fs", operation, time.perf_counter() - start)
+                duration = time.perf_counter() - start
+                level = logging.WARNING if duration > slow_after_seconds else logging.DEBUG
+                logger.log(level, "%s: %.2fs", operation, duration)
 
         return wrapper
 
@@ -364,7 +369,7 @@ class MQTTConnection:
             logger.warning("Cannot stop MQTT client: %s", exc)
 
 
-@log_duration("wb-mqtt-db get_channels RPC")
+@log_duration("wb-mqtt-db get_channels RPC", GET_CHANNELS_RPC_TIMEOUT_SECONDS / 2)
 def get_channels(rpc: Any) -> list[dict[str, Any]]:
     """Get known wb-mqtt-db channels and normalize them to device/control pairs."""
     logger.debug("wb-mqtt-db get_channels RPC call (last seen %d channels)", len(_channels_cache))
@@ -462,7 +467,7 @@ def get_static_values_from_mqtt(mqtt_client: Any) -> list[dict[str, Any]]:
     return results
 
 
-@log_duration("wb-mqtt-db get_values RPC")
+@log_duration("wb-mqtt-db get_values RPC", RPC_TIMEOUT_SECONDS / 2)
 def get_values(
     rpc: Any,
     channels: list[dict[str, Any]],
@@ -578,7 +583,7 @@ def _run_curl(command: list[str], payload: bytes) -> str:
     return result.stdout.decode("utf-8", errors="replace").strip()
 
 
-@log_duration("metrics send")
+@log_duration("metrics send", CURL_MAX_TIME_SECONDS / 2)
 def send_lines(lines: list[str]) -> None:
     """Send compressed Influx Line Protocol batch to cloud metrics endpoint."""
     if not lines:
@@ -716,7 +721,7 @@ def collect_once(rpc: Any, mqtt_client: Any, catch_up: bool) -> bool:
     last_uid = load_last_uid()
     channels = get_cached_channels(rpc)
     if not channels:
-        logger.info("No channels returned by wb-mqtt-db")
+        logger.debug("No channels returned by wb-mqtt-db")
         return False
 
     if last_uid == 0:
