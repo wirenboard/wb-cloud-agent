@@ -1,5 +1,5 @@
 #!/bin/sh
-# Ассистенту сеть не нужна, а анонимный локальный MQTT даёт root через wb-rules: режем все его соединения.
+# The assistant needs no network, and anonymous local MQTT gives root via wb-rules: reject all its connections.
 set -e
 
 ASSISTANT_USER=wb-cloud-assistant

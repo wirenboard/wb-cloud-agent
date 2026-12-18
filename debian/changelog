@@ -1,3 +1,13 @@
+wb-cloud-agent (1.10.2) stable; urgency=medium
+
+  * Metrics collector 1.0.15: the messages of every regular cycle (wb-mqtt-db requests and their
+    duration, sent lines, saved progress) and of a wb-mqtt-db without channels are logged at DEBUG,
+    so the wb-cloud-agent-metrics@ journal keeps only the start, reconnects, warnings and errors
+  * A wb-mqtt-db request or a send that takes longer than half of its timeout is logged at WARNING
+    with its duration
+
+ -- Arseniy Astafev <arseniy.astafev@wirenboard.com>  Fri, 18 Dec 2026 14:20:00 +0300
+
 wb-cloud-agent (1.10.1) stable; urgency=medium
 
   * The network of wb-cloud-assistant is blocked by an nftables rule instead of iptables: with the
